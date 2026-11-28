@@ -660,6 +660,19 @@ export const UserSchema = /* GraphQL */ `
     connection.
     """
     rotationRequired: Boolean
+    """
+    Hyperliquid only: the connection's API (agent) wallet and when it expires.
+    Null until it has been read.
+    """
+    hlAgent: exchangeHlAgent
+  }
+  type exchangeHlAgent {
+    address: String
+    "active | expired | missing | master | unknown"
+    state: String
+    "ms epoch; null when the agent has no expiry or is not listed"
+    expiresAt: Float
+    checkedAt: Float
   }
   type deleteExchangeResponse implements BasicResponse {
     status: Status
@@ -1416,6 +1429,11 @@ export const BotSchema = /* GraphQL */ `
     # The deal is a Combo deal. Optional: resolved from the deal when omitted.
     # A Combo add / reduce scales every rung of the deal (MARKET only).
     combo: Boolean
+    """
+    How an add is placed: market, limit (at limitPrice), chasing limit or
+    split. Chasing limit and split are for adding to DCA deals only.
+    """
+    execution: OrderExecutionInput
   }
   """
   Execute a DCA deal's next safety order immediately, at market.
@@ -2014,6 +2032,7 @@ export const BotSchema = /* GraphQL */ `
     hedge: Boolean
     combo: Boolean
     category: String
+    types: [String]
   }
   type SplitTime {
     d: String
@@ -3099,6 +3118,15 @@ export const BotSchema = /* GraphQL */ `
     botId: String!
     dealId: String!
     type: CloseDCATypeEnum
+    """
+    How to close (spec 249). When set, it replaces type's market/limit
+    choice: market, limit, chasing limit or split, with its own timeout.
+    """
+    execution: OrderExecutionInput
+    """
+    A limit close at this price (spec 249). Only with execution mode limit.
+    """
+    limitPrice: Float
   }
   type botSettings {
     pair: String
@@ -3492,6 +3520,7 @@ export const BotSchema = /* GraphQL */ `
     action: String
     section: String
     join: String
+    dcaLevel: String
   }
   type indicatorSettingsType {
     indicatorLength: Int
@@ -3502,6 +3531,8 @@ export const BotSchema = /* GraphQL */ `
     indicatorInterval: String
     type: IndicatorsEnum
     uuid: String
+    dcaLevel: String
+    hideOnChart: Boolean
     signal: String
     condition: String
     checkLevel: Int
@@ -3638,6 +3669,10 @@ export const BotSchema = /* GraphQL */ `
     sqzKCMult: StringOrNumber
     sqzSignal: String
     sqzMomentum: String
+    obvMaType: String
+    obvMaLength: StringOrNumber
+    cmfLength: StringOrNumber
+    chopLength: StringOrNumber
     divPivotLeft: StringOrNumber
     divPivotRight: StringOrNumber
     divRangeLower: StringOrNumber
@@ -3655,6 +3690,9 @@ export const BotSchema = /* GraphQL */ `
     hma
     rma
     mcginley
+    kama
+    alma
+    lsma
   }
   enum OrderSizeTypeEnum {
     base
@@ -3823,6 +3861,10 @@ export const BotSchema = /* GraphQL */ `
     minTp: String
     closeDealType: CloseDCATypeEnum
     closeOrderType: OrderTypeEnum
+    entryExecution: OrderExecution
+    dcaExecution: OrderExecution
+    tpExecution: OrderExecution
+    slExecution: OrderExecution
     allowRaiseToExchangeMin: Boolean
     reduceToAvailableBalance: Boolean
     reduceToAvailableMinSize: String
@@ -4009,6 +4051,10 @@ export const BotSchema = /* GraphQL */ `
     minTp: String
     closeDealType: CloseDCATypeEnum
     closeOrderType: OrderTypeEnum
+    entryExecution: OrderExecution
+    dcaExecution: OrderExecution
+    tpExecution: OrderExecution
+    slExecution: OrderExecution
     dcaByMarket: Boolean
     terminalDealType: TerminalDealTypeEnum
     useMultiTp: Boolean
@@ -4527,6 +4573,9 @@ export const BotSchema = /* GraphQL */ `
     minTp: String
     closeDealType: String
     closeOrderType: OrderTypeEnum
+    dcaExecution: OrderExecutionInput
+    tpExecution: OrderExecutionInput
+    slExecution: OrderExecutionInput
     dcaByMarket: Boolean
     orderSizeType: String
     useMultiSl: Boolean
@@ -4594,6 +4643,9 @@ export const BotSchema = /* GraphQL */ `
     minTp: String
     closeDealType: String
     closeOrderType: OrderTypeEnum
+    dcaExecution: OrderExecutionInput
+    tpExecution: OrderExecutionInput
+    slExecution: OrderExecutionInput
     dcaByMarket: Boolean
     orderSizeType: String
     useMultiSl: Boolean
@@ -4671,6 +4723,9 @@ export const BotSchema = /* GraphQL */ `
     minTp: String
     closeDealType: String
     closeOrderType: OrderTypeEnum
+    dcaExecution: OrderExecution
+    tpExecution: OrderExecution
+    slExecution: OrderExecution
     dcaByMarket: Boolean
     orderSizeType: String
     useMultiSl: Boolean
@@ -4683,6 +4738,7 @@ export const BotSchema = /* GraphQL */ `
     minimumDeviation: String
     avgPrice: Float
     changed: Boolean
+    changedKeys: [String]
     orderSizePercQty: Float
     step: String
     futures: Boolean
@@ -4745,6 +4801,9 @@ export const BotSchema = /* GraphQL */ `
     minTp: String
     closeDealType: String
     closeOrderType: OrderTypeEnum
+    dcaExecution: OrderExecution
+    tpExecution: OrderExecution
+    slExecution: OrderExecution
     dcaByMarket: Boolean
     orderSizeType: String
     useMultiSl: Boolean
@@ -4757,6 +4816,7 @@ export const BotSchema = /* GraphQL */ `
     minimumDeviation: String
     avgPrice: Float
     changed: Boolean
+    changedKeys: [String]
     orderSizePercQty: Float
     step: String
     futures: Boolean
@@ -4856,6 +4916,8 @@ export const BotSchema = /* GraphQL */ `
     orders: [botOrder]
     assets: botAssets
     dcaBot: [dcaDealBot]
+    "Spec 264: orders the exchange refuses this far from the price, placed once it is near."
+    heldOrders: [dealHeldOrder]
     gridBreakpoints: [gridBreakpoint]
     "Spec 233: ladder levels the bot skipped and will not place by itself."
     missedLevels: [dcaMissedLevel]
@@ -4970,6 +5032,8 @@ export const BotSchema = /* GraphQL */ `
     orders: [botOrder]
     assets: botAssets
     dcaBot: [dcaDealBot]
+    "Spec 264: orders the exchange refuses this far from the price, placed once it is near."
+    heldOrders: [dealHeldOrder]
     gridBreakpoints: [gridBreakpoint]
     strategy: StrategyEnum
     exchange: String
@@ -5002,6 +5066,16 @@ export const BotSchema = /* GraphQL */ `
   type gridBreakpoint {
     price: Float
     displacedPrice: Float
+  }
+  type dealHeldOrder {
+    side: String
+    price: Float
+    qty: Float
+    typeOrder: String
+    minigridId: String
+    dcaLevel: Int
+    band: Float
+    since: Float
   }
   type dcaMissedLevel {
     level: Int
@@ -5291,6 +5365,51 @@ export const BotSchema = /* GraphQL */ `
     LIMIT
     MARKET
   }
+
+  enum OrderExecutionMode {
+    market
+    limit
+    chase
+    split
+  }
+  enum OrderExecutionPace {
+    iceberg
+    twap
+  }
+  enum OrderExecutionSliceMode {
+    market
+    chase
+    limit
+  }
+  enum OrderExecutionFloorAction {
+    pause
+    market
+  }
+  "How an order is executed (base order, DCA orders, take profit, stop loss)."
+  type OrderExecution {
+    mode: OrderExecutionMode
+    repriceSec: Float
+    maxChasePerc: Float
+    timeoutSec: Float
+    slices: Int
+    pace: OrderExecutionPace
+    sliceIntervalSec: Float
+    sliceMode: OrderExecutionSliceMode
+    floorPerc: Float
+    onFloor: OrderExecutionFloorAction
+  }
+  input OrderExecutionInput {
+    mode: OrderExecutionMode!
+    repriceSec: Float
+    maxChasePerc: Float
+    timeoutSec: Float
+    slices: Int
+    pace: OrderExecutionPace
+    sliceIntervalSec: Float
+    sliceMode: OrderExecutionSliceMode
+    floorPerc: Float
+    onFloor: OrderExecutionFloorAction
+  }
   enum StartConditionEnum {
     ASAP
     Manual
@@ -5345,6 +5464,9 @@ export const BotSchema = /* GraphQL */ `
     CANDLE
     OB
     SQZ
+    OBV
+    CMF
+    CHOP
   }
   enum BBCrossingEnum {
     middle
@@ -5361,6 +5483,7 @@ export const BotSchema = /* GraphQL */ `
     action: String
     section: String
     join: String
+    dcaLevel: String
   }
   input indicatorSettings {
     indicatorLength: Int
@@ -5371,6 +5494,8 @@ export const BotSchema = /* GraphQL */ `
     indicatorInterval: String
     type: String
     uuid: String
+    dcaLevel: String
+    hideOnChart: Boolean
     signal: String
     condition: String
     checkLevel: Int
@@ -5507,6 +5632,10 @@ export const BotSchema = /* GraphQL */ `
     sqzKCMult: StringOrNumber
     sqzSignal: String
     sqzMomentum: String
+    obvMaType: String
+    obvMaLength: StringOrNumber
+    cmfLength: StringOrNumber
+    chopLength: StringOrNumber
     divPivotLeft: StringOrNumber
     divPivotRight: StringOrNumber
     divRangeLower: StringOrNumber
@@ -5695,6 +5824,10 @@ export const BotSchema = /* GraphQL */ `
     minTp: String
     closeDealType: CloseDCATypeEnum
     closeOrderType: OrderTypeEnum
+    entryExecution: OrderExecutionInput
+    dcaExecution: OrderExecutionInput
+    tpExecution: OrderExecutionInput
+    slExecution: OrderExecutionInput
     allowRaiseToExchangeMin: Boolean
     reduceToAvailableBalance: Boolean
     reduceToAvailableMinSize: String
@@ -5923,6 +6056,10 @@ export const BotSchema = /* GraphQL */ `
     minTp: String
     closeDealType: CloseDCATypeEnum
     closeOrderType: OrderTypeEnum
+    entryExecution: OrderExecutionInput
+    dcaExecution: OrderExecutionInput
+    tpExecution: OrderExecutionInput
+    slExecution: OrderExecutionInput
     dcaByMarket: Boolean
     """
     Raise a Base/DCA order below the exchange minimum instead of refusing the
@@ -6131,6 +6268,10 @@ export const BotSchema = /* GraphQL */ `
     minTp: String
     closeDealType: CloseDCATypeEnum
     closeOrderType: OrderTypeEnum
+    entryExecution: OrderExecutionInput
+    dcaExecution: OrderExecutionInput
+    tpExecution: OrderExecutionInput
+    slExecution: OrderExecutionInput
     allowRaiseToExchangeMin: Boolean
     reduceToAvailableBalance: Boolean
     reduceToAvailableMinSize: String
@@ -6318,6 +6459,10 @@ export const BotSchema = /* GraphQL */ `
     minTp: String
     closeDealType: CloseDCATypeEnum
     closeOrderType: OrderTypeEnum
+    entryExecution: OrderExecutionInput
+    dcaExecution: OrderExecutionInput
+    tpExecution: OrderExecutionInput
+    slExecution: OrderExecutionInput
     dcaByMarket: Boolean
     """
     Raise a Base/DCA order below the exchange minimum instead of refusing the
@@ -6489,6 +6634,8 @@ export const BotSchema = /* GraphQL */ `
     timeframe: Int
     terminal: Boolean
     exchangeUUIDs: [String]
+    reportingCurrency: String
+    reportingRate: Float
   }
   input getPortfolioByUser {
     timezone: String

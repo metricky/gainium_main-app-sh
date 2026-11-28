@@ -246,6 +246,65 @@ components:
         type: string
         example: 507f1f77bcf86cd799439012
   schemas:
+    OrderExecution:
+      type: object
+      description: >-
+        How an order is executed. market fills at once. limit rests at the
+        trigger price (take profit at a known price, DCA levels) or is placed
+        once at the current price (signals). chase re-places a limit at the
+        current price every repriceSec, never beyond maxChasePerc from the
+        trigger price, and executes the rest at market after timeoutSec. split
+        places the order in slices (iceberg one at a time, or twap on a timer).
+        A stop loss accepts market, chase and split only.
+      required:
+        - mode
+      properties:
+        mode:
+          type: string
+          enum: [market, limit, chase, split]
+        repriceSec:
+          type: number
+          minimum: 5
+          maximum: 600
+          description: chase — seconds between re-placements.
+        maxChasePerc:
+          type: number
+          minimum: 0
+          maximum: 20
+          description: chase — furthest % from the trigger price; 0 = no cap.
+        timeoutSec:
+          type: number
+          minimum: 0
+          maximum: 86400
+          description: limit / chase — seconds before the unfilled rest is executed at market; 0 = never.
+        slices:
+          type: integer
+          minimum: 2
+          maximum: 50
+        pace:
+          type: string
+          enum: [iceberg, twap]
+        sliceIntervalSec:
+          type: number
+          minimum: 5
+          maximum: 3600
+        sliceMode:
+          type: string
+          enum: [market, chase, limit]
+          description: limit is only valid with a known trigger price and not for a stop loss.
+        floorPerc:
+          type: number
+          minimum: 0
+          maximum: 50
+          description: split — stop placing slices when price moves this % against the trigger; 0 = no floor.
+        onFloor:
+          type: string
+          enum: [pause, market]
+      example:
+        mode: chase
+        repriceSec: 10
+        maxChasePerc: 1
+        timeoutSec: 35
     APIListResponse:
       allOf:
         - $ref: "#/components/schemas/APIResponse"
@@ -1804,6 +1863,34 @@ components:
                 - LIMIT
                 - MARKET
               example: LIMIT
+            entryExecution:
+              description: >-
+                How the base order is executed. Null or absent: derived from the older fields
+                (startOrderType, dcaByMarket, closeOrderType, closeDealType).
+              oneOf:
+                - type: 'null'
+                - $ref: '#/components/schemas/OrderExecution'
+            dcaExecution:
+              description: >-
+                How DCA orders are executed. Null or absent: derived from the older fields
+                (startOrderType, dcaByMarket, closeOrderType, closeDealType).
+              oneOf:
+                - type: 'null'
+                - $ref: '#/components/schemas/OrderExecution'
+            tpExecution:
+              description: >-
+                How the take profit is executed. Null or absent: derived from the older fields
+                (startOrderType, dcaByMarket, closeOrderType, closeDealType).
+              oneOf:
+                - type: 'null'
+                - $ref: '#/components/schemas/OrderExecution'
+            slExecution:
+              description: >-
+                How the stop loss is executed. Null or absent: derived from the older fields
+                (startOrderType, dcaByMarket, closeOrderType, closeDealType).
+              oneOf:
+                - type: 'null'
+                - $ref: '#/components/schemas/OrderExecution'
             terminalDealType:
               type: string
               description: Terminal deal handling type
@@ -3706,6 +3793,12 @@ components:
           enum:
             - and
             - or
+        dcaLevel:
+          type: string
+          description: >-
+            startDca groups only. The DCA level (by indicators) whose conditions
+            this group holds; equals the dcaLevel of that level's indicators.
+          example: level-1
       description: SettingsIndicatorGroup configuration
     SettingsIndicators:
       type: object
@@ -3758,6 +3851,9 @@ components:
             - CANDLE
             - OB
             - SQZ
+            - OBV
+            - CMF
+            - CHOP
           example: RSI
         indicatorLength:
           type: number
@@ -3801,6 +3897,19 @@ components:
           type: string
           description: Indicator group ID
           example: group-1
+        dcaLevel:
+          type: string
+          description: >-
+            startDca indicators only. The DCA level this condition belongs to.
+            Indicators sharing dcaLevel form one level (one safety order),
+            triggered by that level's indicator groups. Omit it to make the
+            indicator a level of its own. The level's orderSize and
+            minPercFromLast are read from the indicator whose uuid equals
+            dcaLevel, else the level's first indicator.
+          example: level-1
+        hideOnChart:
+          type: boolean
+          description: Keep the indicator off the dashboard chart. Display only.
         uuid:
           type: string
           description: Unique identifier
@@ -3841,6 +3950,9 @@ components:
             - hma
             - rma
             - mcginley
+            - kama
+            - alma
+            - lsma
           example: ema
         maCrossingValue:
           type: string
@@ -3856,6 +3968,9 @@ components:
             - hma
             - rma
             - mcginley
+            - kama
+            - alma
+            - lsma
           example: price
         maCrossingLength:
           type: number
@@ -4102,6 +4217,9 @@ components:
             - hma
             - rma
             - mcginley
+            - kama
+            - alma
+            - lsma
           example: ema
         mar2length:
           type: number
@@ -4121,6 +4239,9 @@ components:
             - hma
             - rma
             - mcginley
+            - kama
+            - alma
+            - lsma
           example: sma
         bbwMult:
           type: number
@@ -4689,6 +4810,39 @@ components:
             - crossDown
             - any
           example: positive
+        obvMaType:
+          type: string
+          description: "OBV — the moving average the On-Balance Volume line is compared with: indicatorCondition cu/cd = OBV crosses above/below its average, gt/lt = OBV above/below it. Never a level: OBV's value depends on the first candle seen, so indicatorValue must be 0 or empty, and bw and percentile are not accepted. Default sma."
+          enum:
+            - sma
+            - ema
+            - wma
+            - dema
+            - tema
+            - hma
+            - rma
+            - kama
+            - alma
+            - lsma
+          example: sma
+        obvMaLength:
+          type: integer
+          description: OBV — length of the moving average of the OBV line (1-1000). Default 20.
+          minimum: 1
+          maximum: 1000
+          example: 20
+        cmfLength:
+          type: integer
+          description: "Chaikin Money Flow — length (1-1000). Default 20. CMF ranges -1 to +1: indicatorValue must be within -1..1 (0 = money flow turning positive / negative); conditions cu/cd/gt/lt, no bw, no percentile."
+          minimum: 1
+          maximum: 1000
+          example: 20
+        chopLength:
+          type: integer
+          description: "Choppiness Index — length (2-1000). Default 14. CHOP ranges 0 to 100 (above 61.8 = choppy, below 38.2 = trending): indicatorValue must be within 0..100; conditions cu/cd/gt/lt, no bw, no percentile."
+          minimum: 2
+          maximum: 1000
+          example: 14
       description: SettingsIndicators configuration
     UpdateComboBotInput:
       type: object
@@ -8422,6 +8576,118 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           description: Deal not found
+  /api/v2/deals/dca/merge:
+    post:
+      summary: Merge DCA Deals
+      description: |
+        Merge two or more open DCA deals into one deal, as the dashboard's
+        Merge Deals dialog does. Base amounts are summed and the merged deal's
+        average is the weighted average of the sources, fees included, exactly
+        as in the dashboard. The pending orders of the source deals (take
+        profit, stop loss, safety orders) are cancelled and the sources become
+        child deals of the merged deal (`parentId`).
+
+        All deals must be open, on the same exchange account, pair and side,
+        and in the trading context of the `paper-context` header. Combo deals
+        cannot be merged (`/api/v2/deals/combo/merge` answers 400).
+
+        The merge is asynchronous: a 202 means the request was checked and sent
+        to the bot of `targetDealId`. The result appears as the merged deal in
+        `GET /api/v2/deals/dca`, or, if the bot refuses it (for example while
+        the exchange refuses the account's API key), as a bot event. Calling
+        again with deals that were already merged returns 409.
+
+        Notes:
+        - A bot using ASAP start conditions may open a new deal right after the
+          merge.
+        - Take profit, stop loss and DCA of the merged deal can be changed
+          afterwards with `PUT /api/v2/deals/dca/{dealId}`.
+        - `useDca` only carries a plain percentage ladder; indicator, custom
+          and ATR/ADR ladders cannot be carried to a merged deal.
+
+        Requires write permission of API keys. A key restricted to one bot can
+        merge only that bot's deals.
+      tags:
+        - Deals - DCA
+      operationId: mergeDcaDeals
+      parameters:
+        - $ref: "#/components/parameters/PaperContextHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - dealIds
+              properties:
+                dealIds:
+                  type: array
+                  minItems: 2
+                  description: IDs of the open DCA deals to merge
+                  items:
+                    type: string
+                  example:
+                    - 507f1f77bcf86cd799439012
+                    - 507f1f77bcf86cd799439014
+                targetDealId:
+                  type: string
+                  description: One of `dealIds`. Its bot owns the merged deal. Default is the first ID.
+                  example: 507f1f77bcf86cd799439012
+                useTp:
+                  type: boolean
+                  description: The merged deal takes its bot's take profit. Omitted, only an indicator or webhook close carries over.
+                useSl:
+                  type: boolean
+                  description: The merged deal takes its bot's stop loss. Omitted, only an indicator or webhook close carries over.
+                useDca:
+                  type: boolean
+                  description: The merged deal restarts its bot's DCA ladder from the merged average (percentage ladders only).
+                dcaOrders:
+                  type: integer
+                  minimum: 1
+                  description: Levels of that ladder, capped at the bot's. Omitted, the bot's.
+      responses:
+        "202":
+          description: Merge request sent to the bot
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - OK
+                    example: OK
+                  reason:
+                    type: string
+                    nullable: true
+                    example: null
+                  data:
+                    type: object
+                    properties:
+                      botId:
+                        type: string
+                        description: Bot that owns the merged deal
+                      targetDealId:
+                        type: string
+                      dealIds:
+                        type: array
+                        items:
+                          type: string
+                      message:
+                        type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: A deal was not found
+        "409":
+          description: A deal is not open, or was already merged into another deal
   /api/v2/deals/terminal/{dealId}/reduce-funds:
     post:
       summary: Reduce Funds from Terminal Deal

@@ -1,4 +1,8 @@
 import {
+  EXECUTION_SETTING_KEYS,
+  validateOrderExecution,
+} from '../../../bot/dca/orderExecution'
+import {
   BotSettings,
   ComboBotSettings,
   CreateComboBotInput,
@@ -24,6 +28,7 @@ import {
   FieldConfig,
   validators,
   ValidatorsEnum,
+  readNumericText,
   validateNestedObjects,
   indicatorCoreConfig,
   indicatorGroupConfig,
@@ -63,6 +68,21 @@ const validateCommonSchema = <
     )[]
   ).forEach((key) => {
     if (key === 'exchangeUUID' || key === 'exchange' || key === 'vars') {
+      return
+    }
+    // Spec 242 — order execution objects (DCA / combo / terminal only). They
+    // have no entry in the flat field config, so they are validated here.
+    if (
+      (EXECUTION_SETTING_KEYS as readonly string[]).includes(key) &&
+      'closeOrderType' in defaults
+    ) {
+      const error = validateOrderExecution(
+        (input as unknown as Record<string, unknown>)[key],
+        key === 'slExecution' ? 'sl' : undefined,
+      )
+      if (error) {
+        response.errors.push([key, `Field ${key} ${error}`])
+      }
       return
     }
     if (!(key in defaults)) {
@@ -108,7 +128,7 @@ const validateCommonSchema = <
     // Additional constraints based on type
     const isArray = Array.isArray(value)
     const isString = typeof value === 'string'
-    const num = isString ? parseFloat(value) : value
+    const num = isString ? readNumericText(value) : value
 
     if (isArray) {
       // Array length validation (min/max apply to array size)
@@ -169,7 +189,7 @@ const validateCommonSchema = <
       }
 
       // Precision validation for numeric strings with fallback to global maxPrecision
-      if (value !== '' && !isNaN(parseFloat(value))) {
+      if (value !== '' && !isNaN(readNumericText(value))) {
         const maxPrec = config.maxPrecision ?? maxPrecision
         const parts = value.split('.')
         if (parts[1] && parts[1].length > maxPrec) {

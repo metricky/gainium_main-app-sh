@@ -1,4 +1,7 @@
 import { v4 } from 'uuid'
+import AuthFailureGuard from '../bot/authGuard'
+import { reportingProfitExpr } from '../utils/fiatProfit'
+import { reportingRateSeries } from '../utils/fxHistory'
 import { withExchangeCaller } from '../exchange/requestContext'
 import DB from '../db'
 import type { PipelineStage, ProjectionFields } from 'mongoose'
@@ -56,6 +59,7 @@ import {
   UserSchema,
   HedgeComboBacktestingResult,
   HedgeDCABacktestingResult,
+  OrderExecution,
 } from '../../types'
 import BotInstance from '../bot'
 import {
@@ -133,6 +137,10 @@ import {
   brokerCodesDb,
 } from '../db/dbInit'
 import { withTerminalMoveGuard } from './handlers/terminalMove'
+import {
+  fundsExecutionError,
+  validateOrderExecution,
+} from '../bot/dca/orderExecution'
 import { backtestNotFound, dealNotFound, errorAccess } from './errorResponse'
 import {
   createPaperUser,
@@ -181,6 +189,7 @@ import {
   cancelOrderOnExchange,
   getAllOpenOrders,
   getAllOpenPositions,
+  okxLinearCloseContracts,
   OPEN_LIST_DEADLINE_MS,
   placeOrderOnExchange,
 } from './handlers/orders.handler'
@@ -194,7 +203,6 @@ import {
   BACKTEST_SERVICE_TARGET,
   sendServerSideRequest,
 } from './handlers/backtest'
-import { MathHelper } from '../utils/math'
 import fs from 'fs'
 import Rabbit from '../db/rabbit'
 import RedisClient from '../db/redis'
@@ -207,6 +215,11 @@ import { getInPositions } from './handlers/inPositions.handler'
 import { TradingCostsService } from './handlers/tradingCosts.handler'
 import { DEAL_TOTALS_ARGS } from '../bot/dealListFilter'
 import { redactBotListResult } from '../bot/redactBotCredentials'
+import {
+  botEventAlertsCond,
+  botEventDealsCond,
+  botEventTypesCond,
+} from './botEventTypeFilter'
 
 /**
  * The single reply every failed password login gets, whatever went wrong.
@@ -232,8 +245,6 @@ const isFavoritePresetParams = (params: string): boolean => {
     return false
   }
 }
-
-const math = new MathHelper()
 
 type PairsCacheEntry = {
   latestKey: string | null
@@ -1555,6 +1566,7 @@ const resolvers = <
           hedge?: boolean
           combo?: boolean
           category?: 'recent' | 'deals' | 'alerts'
+          types?: string[]
         }
       },
       { token, req }: InputRequest,
@@ -1566,7 +1578,14 @@ const resolvers = <
       if (user.status === StatusEnum.notok) {
         return user
       }
-      const { botId: _botId, hedge, combo, category, ...grid } = input
+      const {
+        botId: _botId,
+        hedge,
+        combo,
+        category,
+        types,
+        ...grid
+      } = input
       const userId = user.data._id.toString()
       let botId = [_botId]
       const { filter, ...rest } = mapDataGridOptionsToMongoOptions(grid)
@@ -1590,16 +1609,14 @@ const resolvers = <
       // events, newest first — no filter); "deals" and "alerts" are filtered
       // subsets. Alerts = error/warning type; deals = deal-tied events that
       // aren't alerts.
-      const alertCond = { type: { $in: ['error', 'warning'] } }
-      const dealCond = { deal: { $exists: true, $nin: [null, ''] } }
       const categoryCond = (
         cat?: 'recent' | 'deals' | 'alerts',
       ): object | null => {
         if (cat === 'alerts') {
-          return alertCond
+          return botEventAlertsCond()
         }
         if (cat === 'deals') {
-          return { $and: [dealCond, { $nor: [alertCond] }] }
+          return botEventDealsCond()
         }
         // 'recent' (and no category) → all events, unfiltered.
         return null
@@ -1613,6 +1630,12 @@ const resolvers = <
       }
       if ((filter as { $or?: object[] }).$or) {
         baseConds.push({ $or: (filter as { $or: object[] }).$or })
+      }
+      // A multi-type selection (e.g. Orders + Errors) is a union, AND-ed with
+      // the rest of the filter.
+      const typesCond = botEventTypesCond(types)
+      if (typesCond) {
+        baseConds.push(typesCond)
       }
       const buildQuery = (cat?: 'recent' | 'deals' | 'alerts') => {
         const cond = categoryCond(cat)
@@ -3143,6 +3166,10 @@ const resolvers = <
           botType?: BotType
           terminal?: boolean
           exchangeUUIDs?: string[]
+          /** Dashboard reporting currency; the result is then that currency's amount ÷ `reportingRate`. */
+          reportingCurrency?: string
+          /** The dashboard's own units-per-USD for `reportingCurrency`. */
+          reportingRate?: number
         }
       },
       { token, paperContext }: InputRequest,
@@ -3152,6 +3179,28 @@ const resolvers = <
         return user
       }
       const timezone = input?.timezone || user.data.timezone
+      // Realized profit in the reporting currency: the part made in that
+      // currency at face value, the rest at the rate of the day it was made.
+      // Returned ÷ the dashboard's own rate, because the dashboard multiplies
+      // every USD figure by that rate — so it shows exactly this amount.
+      const reportingCode = input?.reportingCurrency?.toUpperCase()
+      const reportingRate = Number(input?.reportingRate)
+      let profitValue: string | Record<string, unknown> = '$profitUsd'
+      if (
+        reportingCode &&
+        reportingCode !== 'USD' &&
+        isReportingCurrency(reportingCode) &&
+        reportingRate > 0 &&
+        Number.isFinite(reportingRate)
+      ) {
+        const series = await reportingRateSeries(reportingCode, reportingRate)
+        profitValue = {
+          $divide: [
+            reportingProfitExpr(reportingCode, series.rates, series.from),
+            reportingRate,
+          ],
+        }
+      }
 
       const timeframe = input?.timeframe || 0
       const botType = input?.botType
@@ -3175,7 +3224,7 @@ const resolvers = <
             {
               $project: {
                 _id: 1,
-                profitUsd: 1,
+                profitUsd: profitValue,
                 updateTime: '$time',
               },
             },
@@ -3212,7 +3261,7 @@ const resolvers = <
             {
               $project: {
                 _id: 1,
-                profitUsd: 1,
+                profitUsd: profitValue,
                 updateTime: '$time',
               },
             },
@@ -3243,7 +3292,7 @@ const resolvers = <
             {
               $project: {
                 _id: 1,
-                profitUsd: 1,
+                profitUsd: profitValue,
                 updated: '$time',
               },
             },
@@ -3274,7 +3323,7 @@ const resolvers = <
             {
               $project: {
                 _id: 1,
-                profitUsd: 1,
+                profitUsd: profitValue,
                 updated: '$time',
               },
             },
@@ -3305,7 +3354,7 @@ const resolvers = <
             {
               $project: {
                 _id: 1,
-                profitUsd: 1,
+                profitUsd: profitValue,
                 updated: '$time',
               },
             },
@@ -3339,7 +3388,7 @@ const resolvers = <
                   $min: '$time',
                 },
                 quote: {
-                  $sum: '$profitUsd',
+                  $sum: profitValue,
                 },
               },
             },
@@ -3507,7 +3556,7 @@ const resolvers = <
           {
             $project: {
               _id: 1,
-              profitUsdt: '$profitUsd',
+              profitUsdt: profitValue,
               date: {
                 $convert: {
                   input: '$time',
@@ -5592,6 +5641,7 @@ const resolvers = <
           dealId: string
           botId: string
           combo?: boolean
+          execution?: OrderExecution | null
         }
       },
       { token, req, paperContext }: InputRequest,
@@ -5604,6 +5654,10 @@ const resolvers = <
         return user
       }
       const { botId, dealId, combo, ...rest } = input
+      const fundsError = fundsExecutionError(input.execution, combo === true)
+      if (fundsError) {
+        return { status: StatusEnum.notok, reason: fundsError, data: null }
+      }
       return await Bot.addDealFunds(
         botId,
         dealId,
@@ -5686,6 +5740,7 @@ const resolvers = <
           dealId: string
           botId: string
           combo?: boolean
+          execution?: OrderExecution | null
         }
       },
       { token, req, paperContext }: InputRequest,
@@ -5697,7 +5752,15 @@ const resolvers = <
       if (user.status === StatusEnum.notok) {
         return user
       }
-      const { botId, dealId, combo, ...rest } = input
+      const { botId, dealId, combo, execution, ...rest } = input
+      const mode = execution?.mode
+      if (mode === 'chase' || mode === 'split') {
+        return {
+          status: StatusEnum.notok,
+          reason: 'Reduce funds is placed at market or as a limit order',
+          data: null,
+        }
+      }
       return await Bot.reduceDealFunds(
         botId,
         dealId,
@@ -7113,6 +7176,9 @@ const resolvers = <
         const oldOkxSource = find.okxSource
         const oldBybitHost = find.bybitHost
         const oldSubaccount = find.subaccount
+        // Set when the stored credential is genuinely replaced; read after the
+        // save to drop the dead key's auth cooldown.
+        let credentialsReplaced = false
         if (!paperExchanges.includes(find.provider)) {
           if (
             oldKey !== key ||
@@ -7213,6 +7279,9 @@ const resolvers = <
                 `Rotation nudge cleared: user ${user.data._id} (${user.data.username}) replaced ${find.provider} credential ${find.uuid}`,
               )
             }
+            if (credentialsChanged) {
+              credentialsReplaced = true
+            }
           }
           // Held on to before re-encryption. The change detection and the
           // open-stream payload below used to recover these by decrypting what
@@ -7284,6 +7353,16 @@ const resolvers = <
             }
           }
           logger.debug(`Update Exchange for user ${user.data._id} ${uuid}`)
+          // The auth cooldown is keyed on the connection and replays the OLD
+          // key's rejection to every bot for up to an hour. That key no longer
+          // exists, so drop it and let the bots' next call use the new one.
+          if (credentialsReplaced) {
+            await AuthFailureGuard.clear(uuid).catch((e) =>
+              logger.warn(
+                `[updateExchange] auth cooldown clear failed for ${uuid}: ${e}`,
+              ),
+            )
+          }
           userUtils
             .connectUserBalance(user.data._id.toString(), uuid)
             .then(() =>
@@ -8346,6 +8425,8 @@ const resolvers = <
           botId: string
           dealId: string
           type?: CloseDCATypeEnum
+          execution?: OrderExecution | null
+          limitPrice?: number | null
         }
       },
       { token, req }: InputRequest,
@@ -8357,13 +8438,41 @@ const resolvers = <
       if (user.status === StatusEnum.notok) {
         return user
       }
+      // Spec 249 — the close dialog's execution, checked before dispatch so a
+      // bad value is answered here instead of being dropped in the worker.
+      const executionError = validateOrderExecution(input.execution, 'close')
+      if (executionError) {
+        return {
+          status: StatusEnum.notok,
+          reason: `execution ${executionError}`,
+          data: null,
+        }
+      }
+      if (
+        input.limitPrice != null &&
+        (input.execution?.mode !== 'limit' || !(input.limitPrice > 0))
+      ) {
+        return {
+          status: StatusEnum.notok,
+          reason: 'limitPrice needs execution mode limit and a positive price',
+          data: null,
+        }
+      }
       return Bot.closeDCADeal(
         user.data._id.toString(),
         input.botId,
         input.dealId,
-        input.type,
+        input.execution
+          ? input.execution.mode === 'market'
+            ? CloseDCATypeEnum.closeByMarket
+            : CloseDCATypeEnum.closeByLimit
+          : input.type,
         undefined,
         !!user.data.paperContext,
+        undefined,
+        undefined,
+        input.execution ?? undefined,
+        input.limitPrice ?? undefined,
       )
     },
     closeComboDeal: async (
@@ -8375,6 +8484,8 @@ const resolvers = <
           botId: string
           dealId: string
           type?: CloseDCATypeEnum
+          execution?: OrderExecution | null
+          limitPrice?: number | null
         }
       },
       { token, req }: InputRequest,
@@ -8386,13 +8497,41 @@ const resolvers = <
       if (user.status === StatusEnum.notok) {
         return user
       }
+      // Spec 249 — the close dialog's execution, checked before dispatch so a
+      // bad value is answered here instead of being dropped in the worker.
+      const executionError = validateOrderExecution(input.execution, 'close')
+      if (executionError) {
+        return {
+          status: StatusEnum.notok,
+          reason: `execution ${executionError}`,
+          data: null,
+        }
+      }
+      if (
+        input.limitPrice != null &&
+        (input.execution?.mode !== 'limit' || !(input.limitPrice > 0))
+      ) {
+        return {
+          status: StatusEnum.notok,
+          reason: 'limitPrice needs execution mode limit and a positive price',
+          data: null,
+        }
+      }
       return Bot.closeComboDeal(
         user.data._id.toString(),
         input.botId,
         input.dealId,
-        input.type,
+        input.execution
+          ? input.execution.mode === 'market'
+            ? CloseDCATypeEnum.closeByMarket
+            : CloseDCATypeEnum.closeByLimit
+          : input.type,
         undefined,
         !!user.data.paperContext,
+        undefined,
+        undefined,
+        input.execution ?? undefined,
+        input.limitPrice ?? undefined,
       )
     },
     closeOrderOnExchange: async (
@@ -8510,16 +8649,11 @@ const resolvers = <
           pair: activePosition.symbol,
           exchange: ExchangeEnum.okxLinear,
         })
-        const pair = pairsInfo?.data?.result
-        if (pair) {
-          const denominator =
-            pair.baseAsset.step > 1
-              ? 1 / pair.baseAsset.step
-              : +`1${'0'.repeat(
-                  math.getPricePrecision(`${pair.baseAsset.step ?? 1}`),
-                )}`
-          orderData.quantity = orderData.quantity / denominator
-        }
+        // Spec 296: coins → contracts once, by the engine's own rule.
+        orderData.quantity = okxLinearCloseContracts(
+          orderData.quantity,
+          pairsInfo?.data?.result,
+        )
       }
       const result = await placeOrderOnExchange(exchange, orderData)
       if (result.status === StatusEnum.notok) {

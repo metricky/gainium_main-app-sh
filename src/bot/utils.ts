@@ -468,11 +468,23 @@ export const getSettingsChangeDescription = (
 
 export const futuresPosition = 'Futures position'
 
+/**
+ * The subType production's builtin `boterrorrules` give every message holding
+ * `reduce-only` / `reduceonly` (Binance's and Bybit's reduce-only refusals
+ * among them). Those rules take precedence over `errorDict`, so on a live
+ * install a refusal the dict files under {@link futuresPosition} arrives
+ * labelled with this one instead. Spec `269`.
+ */
+export const futuresPositionRestriction = 'Futures position restriction'
+
 export const futuresLiquidation = 'Futures liquidation'
 
 export const exchangeProblems = 'Exchange connection'
 
 export const orderPrice = 'Order price'
+
+/** The venue's market for the pair is closed (Bitget stock tokens off hours). Spec 248. */
+export const marketClosed = 'Market closed'
 
 export const exchangeOrdersLimits = 'Exchange orders limits'
 
@@ -502,6 +514,15 @@ export const complianceRestriction = 'Compliance restriction'
  * Its own subType so the admin rules can tune it without touching real errors.
  */
 export const positionLeftOpen = 'Position left open'
+
+/**
+ * Spec `267`. A spot LONG deal's close ran short: the exchange refused the sale
+ * of the rest for insufficient balance. Either the coins are locked by other
+ * orders (the deal stays open) or they are gone (the deal closes with
+ * `unsoldBase` stamped). Either way the user now holds coins the close did not
+ * sell, so it must reach them. A warning, never a bot error.
+ */
+export const closeLeftUnsold = 'Close left coins unsold'
 
 /**
  * A close request was accepted and answered `ok`, but the engine could not act
@@ -582,6 +603,23 @@ export const orderBelowExchangeMinSubType = 'Order below exchange minimum'
 export const refusedBaseEntrySubType = 'Base order cancelled by exchange'
 
 /**
+ * A combo grid order the venue keeps refusing on price after the engine
+ * re-priced it to the venue's band edge or the market, so nothing can place
+ * it (`priceBandReprice.ts`). Raised directly through `processError`, never
+ * matched by text: the venue's own words classify as the non-erroring
+ * `Order price`, which is exactly what hid this condition.
+ */
+export const unplaceableGridOrderSubType = 'Grid order cannot be placed'
+
+/**
+ * The venue refused a safety or grid order because its price is too far from
+ * the market, and the engine is holding it to place once the price comes
+ * within range (`outOfBandRetry.ts`). A warning, never a bot error, raised once
+ * per held level directly through `processError`, never matched by text.
+ */
+export const orderWaitingForPrice = 'Order waiting for price'
+
+/**
  * The venue refused an order because position + resting orders on the contract
  * have reached the account's risk tier. Same name as the builtin boterrorrules
  * subType, so installs without the DB rule classify it identically. Gated per
@@ -596,7 +634,7 @@ export const errorDict = {
   unknownOid: orderProcessing,
   'Indicators error: ': indicatorsError,
   'Exceeded the maximum allowable position at current leverage':
-    'Futures position restriction',
+    futuresPositionRestriction,
   'API key is invalid': apiError,
   'Invalid API-key, IP, or permissions for action': apiError,
   "API key doesn't exist": apiError,
@@ -706,6 +744,11 @@ export const errorDict = {
   'Order price is not within the price limit': orderPrice,
   'lowest price limit for sell': orderPrice,
   'highest price limit for buy': orderPrice,
+  // Bitget spot: `rnvda/usdt trading price cannot exceed 10%` /
+  // `the trade price of rmrna/usdt cannot exceed the current price, 20%.`
+  'trading price cannot exceed': orderPrice,
+  'cannot exceed the current price': orderPrice,
+  'market is closed': marketClosed,
   'Cannot start the bot because of hard limits': 'User limit',
   'Reduce order is rejected': futuresPosition,
   'reduce only order would increase position': futuresPosition,
@@ -1005,6 +1048,113 @@ export const closeByTimerSettingsKeys = [
   'closeByTimerUnits',
 ]
 const onlyComboSettingsKeys = ['comboTpBase']
+/**
+ * A percentage the engine will turn into a price must parse as a finite number.
+ * `parseFloat('abc')` is NaN, and a NaN stop-loss percentage leaves the engine
+ * with a level of 0: a long deal's stop can then never trigger and a short
+ * deal's triggers on the next tick. Accepts what the deal forms send (numeric
+ * strings) and plain numbers.
+ */
+const isFiniteNumberLike = (v: unknown) =>
+  typeof v === 'number'
+    ? Number.isFinite(v)
+    : typeof v === 'string' && v.trim() !== '' && Number.isFinite(+v)
+
+/**
+ * Deal-edit guard shared by every route (GraphQL, REST v1, REST v2) that ends
+ * in `updateDCADealSettings` / `updateComboDealSettings`.
+ *
+ * Unlike {@link checkDCADealSettings} it does not police which keys a caller
+ * may send. The dashboard's deal drawer sends many keys that validator does
+ * not list, often as null. It looks only at the settings the deal will have
+ * after the edit, and refuses when stop loss or take profit is switched on
+ * but the number the engine needs for it cannot be parsed.
+ */
+export const checkDealEditProtectionNumbers = (
+  current: Partial<DCADealsSettings>,
+  patch: Partial<DCADealsSettings>,
+  opts: {
+    /** `vars.paths[].path` of the bot: a value bound to a global variable is
+     * resolved at run time, so its stored copy is not what the engine reads. */
+    boundPaths?: string[]
+    /** A hedge leg whose stop loss / take profit the hedge owns (externalSl /
+     * externalTp) does not read its own percentage. */
+    skipSl?: boolean
+    skipTp?: boolean
+  } = {},
+): { status: StatusEnum.ok } | { status: StatusEnum.notok; reason: string } => {
+  const merged = { ...(current ?? {}), ...(patch ?? {}) } as Partial<
+    DCADealsSettings
+  >
+  const bound = (key: string) =>
+    (opts.boundPaths ?? []).some(
+      (p) => p === `settings.${key}` || p.startsWith(`settings.${key}.`),
+    )
+  const slByPercent =
+    !opts.skipSl &&
+    !bound('slPerc') &&
+    !bound('multiSl') &&
+    !bound('fixedSlPrice') &&
+    !!merged.useSl &&
+    (merged.dealCloseConditionSL === undefined ||
+      merged.dealCloseConditionSL === null ||
+      merged.dealCloseConditionSL === CloseConditionEnum.tp)
+  if (slByPercent) {
+    if (merged.useMultiSl) {
+      if (
+        !(merged.multiSl ?? []).every((t) => isFiniteNumberLike(t?.target))
+      ) {
+        return {
+          status: StatusEnum.notok,
+          reason: 'Stop loss levels must be numbers',
+        }
+      }
+    } else if (
+      !(
+        merged.useFixedSLPrices && isFiniteNumberLike(merged.fixedSlPrice)
+      ) &&
+      !isFiniteNumberLike(merged.slPerc)
+    ) {
+      return {
+        status: StatusEnum.notok,
+        reason: 'Stop loss % must be a number',
+      }
+    }
+  }
+  const tpByPercent =
+    !opts.skipTp &&
+    !bound('tpPerc') &&
+    !bound('multiTp') &&
+    !bound('fixedTpPrice') &&
+    !!merged.useTp &&
+    (merged.dealCloseCondition === undefined ||
+      merged.dealCloseCondition === null ||
+      merged.dealCloseCondition === CloseConditionEnum.tp)
+  if (tpByPercent) {
+    if (merged.useMultiTp) {
+      if (
+        !(merged.multiTp ?? []).every((t) => isFiniteNumberLike(t?.target))
+      ) {
+        return {
+          status: StatusEnum.notok,
+          reason: 'Take profit levels must be numbers',
+        }
+      }
+    } else if (
+      !(
+        merged.useFixedTPPrices && isFiniteNumberLike(merged.fixedTpPrice)
+      ) &&
+      !isFiniteNumberLike(merged.tpPerc)
+    ) {
+      return {
+        status: StatusEnum.notok,
+        reason: 'Take profit % must be a number',
+      }
+    }
+  }
+  return { status: StatusEnum.ok }
+}
+
 export const checkDCADealSettings = (
   parentSettings: DCABotSettings | DCADealsSettings,
   settings: Partial<DCADealsSettings>,

@@ -200,6 +200,7 @@ Some indicators have modes that change what the condition reads — check the ty
 - `CANDLE` is N candles of one colour in a row (`candleSource`, `candleColor`, `candleCount`, `candleTrigger`); `SQZ` is a squeeze state AND a momentum (`sqzSignal`, `sqzMomentum`; both `any` never fires; `sqzBBMult` defaults to 1.5, as the chart TradingView displays). Neither reads `indicatorCondition` or `indicatorValue`.
 - `PC` (Price Change) reads the latest candle's move from its open, in percent: `pcValue` > 0 = the move up to the high, < 0 = the move down to the low. `pcCompare` `gt` (default) = greater than |pcValue|, `lt` = lower than, `bw` = between |pcValue| and |pcValue2| (same sign, e.g. `"2"` and `"5"`, or `"-2"` and `"-5"`).
 - `OB` compares the close (`indicatorCondition` cu/cd/gt/lt) with `obLevel` of the latest `obSide` order block; no active block = no signal.
+- `OBV` compares the On-Balance Volume line with its own moving average (`obvMaType`, `obvMaLength`; `indicatorCondition` cu/cd/gt/lt) — never a level, so `indicatorValue` must be `"0"` (or left out); no `bw`, no percentile. `CMF` (Chaikin Money Flow, `cmfLength`) is compared with `indicatorValue` within −1…+1, `CHOP` (Choppiness Index, `chopLength` ≥ 2) within 0…100 (above 61.8 = choppy, below 38.2 = trending); a level outside the range is rejected. `MA` and `MAR` also take `kama`, `alma` and `lsma` as average types (not Bollinger, Keltner or MACD averages).
 - `DIV` takes optional pivot settings (`divPivotLeft`, `divPivotRight`, `divRangeLower` < `divRangeUpper`); leave them out for the defaults. `SESSION` Price levels runs only during the session unless `sessionLevelsActive` is `outside` or `always` (then a crossing of the price with a `prev*` level also fires on the first candle after the session, e.g. a Monday range broken on Tuesday 00:00).
 ```python
 response = requests.put(
@@ -217,6 +218,23 @@ response = requests.put(
     },
     headers=headers,
 )
+```
+
+Several conditions on one DCA level: give the level's indicators the same `dcaLevel` and put them in `startDca` groups carrying that `dcaLevel` (groups combine with `join`, as for deal start). Level 1 below places its safety order on `RSI < 30 OR (MFI < 20 AND CCI < -100)`; the size and distance sit on the indicator whose `uuid` equals `dcaLevel`:
+```python
+"indicators": [
+    {"type": "RSI", "uuid": "lvl1", "dcaLevel": "lvl1", "groupId": "lvl1-a",
+     "indicatorAction": "startDca", "section": "dca", "indicatorValue": "30",
+     "minPercFromLast": "1.5", "orderSize": "20"},
+    {"type": "MFI", "uuid": "lvl1-mfi", "dcaLevel": "lvl1", "groupId": "lvl1-b",
+     "indicatorAction": "startDca", "section": "dca", "indicatorValue": "20"},
+    {"type": "CCI", "uuid": "lvl1-cci", "dcaLevel": "lvl1", "groupId": "lvl1-b",
+     "indicatorAction": "startDca", "section": "dca", "indicatorValue": "-100"},
+],
+"indicatorGroups": [
+    {"id": "lvl1-a", "logic": "and", "action": "startDca", "section": "dca", "dcaLevel": "lvl1"},
+    {"id": "lvl1-b", "logic": "and", "action": "startDca", "section": "dca", "dcaLevel": "lvl1", "join": "or"},
+],
 ```
 
 ## API Endpoints
@@ -293,6 +311,7 @@ For detailed schema references, see [SCHEMAS.md](./SCHEMAS.md).
 | GET | `/api/v2/deals/dca` | Query params | [DealListResponse](./SCHEMAS.md#deallistresponse) | Get DCA Deals |
 | POST | `/api/v2/deals/dca/add-funds` | [AddFundsSchema](./SCHEMAS.md#addfundsschema) | Success response | Add Funds to Deal |
 | POST | `/api/v2/deals/dca/reduce-funds` | [AddFundsSchema](./SCHEMAS.md#addfundsschema) | Success response | Reduce Funds from Deal |
+| POST | `/api/v2/deals/dca/merge` | inline (`dealIds`, `targetDealId`, `useTp`, `useSl`, `useDca`, `dcaOrders`) | 202 request sent (async) | Merge DCA Deals |
 | POST | `/api/v2/deals/dca/{botId}/start` | Query params | Success response | Start New DCA Deal |
 | PUT | `/api/v2/deals/dca/{dealId}` | [UpdateDCADealsInput](./SCHEMAS.md#updatedcadealsinput) | Success response | Update DCA Deal |
 | DELETE | `/api/v2/deals/dca/{dealId}` | Query params | Success response | Close DCA Deal |

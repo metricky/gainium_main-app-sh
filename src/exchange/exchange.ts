@@ -1,4 +1,4 @@
-import AbstractExchange, { OpenOrderRequest } from './index'
+import AbstractExchange, { OpenOrderRequest, type BookTicker } from './index'
 import {
   AccountFill,
   AllPricesResponse,
@@ -466,20 +466,31 @@ class Exchange extends AbstractExchange {
    *
    * `sinceMs` pages backwards; an empty array means there is no more history
    * (and is also what every venue publishing no such feed returns).
+   *
+   * `symbol` narrows the read to one pair. Venues whose trade history is per
+   * symbol (Binance futures) answer fills only when it is named; the others
+   * ignore it.
    */
   async getAccountFills(
     sinceMs?: number,
+    symbol?: string,
     timeProfile = this.getEmptyTimeProfile('getAccountFills'),
   ): Promise<BaseReturn<AccountFill[]>> {
+    const params = {
+      ...(sinceMs ? { since: `${sinceMs}` } : {}),
+      ...(symbol ? { symbol } : {}),
+    }
     const result = await this.apiCall<AccountFill[]>(
       {
         endpoint: 'accountFills',
         method: 'get',
         isPrivate: true,
-        params: sinceMs ? { since: `${sinceMs}` } : undefined,
+        params: Object.keys(params).length ? params : undefined,
       },
       timeProfile,
-    ).catch(this.handleError(this.getAccountFills, timeProfile))
+    ).catch(
+      this.handleError(this.getAccountFills, sinceMs, symbol, timeProfile),
+    )
     this.saveTimeProfile(result.timeProfile)
     return result.data
   }
@@ -507,10 +518,16 @@ class Exchange extends AbstractExchange {
     data: {
       symbol: string
       newClientOrderId: string
+      /**
+       * When the order was placed (ms). Optional hint: venues whose order
+       * history is time-windowed (Bybit) can then answer "not found"
+       * definitively instead of only for the recent window.
+       */
+      since?: number
     },
     timeProfile = this.getEmptyTimeProfile('getOrder'),
   ): Promise<BaseReturn<CommonOrder>> {
-    const { newClientOrderId, symbol } = data
+    const { newClientOrderId, symbol, since } = data
     const result = await this.apiCall<CommonOrder>(
       {
         endpoint: 'order',
@@ -518,6 +535,7 @@ class Exchange extends AbstractExchange {
         params: {
           newClientOrderId,
           symbol,
+          ...(since !== undefined ? { since } : {}),
         },
         isPrivate: true,
       },
@@ -624,6 +642,26 @@ class Exchange extends AbstractExchange {
       },
       timeProfile,
     ).catch(this.handleError(this.getUserFees, _symbol, timeProfile))
+    this.saveTimeProfile(result.timeProfile)
+    return result.data
+  }
+
+  /** Best bid / ask from the connector; never cached (spec 242 §4.3.1). */
+  async bookTicker(
+    symbol: string,
+    timeProfile = this.getEmptyTimeProfile('bookTicker'),
+  ): Promise<BaseReturn<BookTicker>> {
+    const result = await this.apiCall<BookTicker>(
+      {
+        endpoint: 'bookTicker',
+        method: 'get',
+        params: {
+          symbol,
+          exchange: this.exchange,
+        },
+      },
+      timeProfile,
+    ).catch(this.handleError(this.bookTicker, symbol, timeProfile))
     this.saveTimeProfile(result.timeProfile)
     return result.data
   }

@@ -1,4 +1,8 @@
 import { coerceBaseFundingSetting } from './baseFundingGate'
+import {
+  dealHoldsPosition,
+  RESTORE_NEVER_OPENED_REASON,
+} from './dca/restoreDealGuard'
 import DB from '../db'
 import { v4 } from 'uuid'
 import { Worker, isMainThread, threadId } from 'worker_threads'
@@ -107,6 +111,7 @@ import {
   DCATypeEnum,
   ExchangeEnum,
   InitialPriceFromEnum,
+  OrderExecution,
   OrderStatusType,
   StatusEnum,
   UserSchema,
@@ -123,6 +128,7 @@ import {
   convertHedgeComboBotToArray,
   findPairBySymbol,
   updateRelatedBotsInVar,
+  checkDealEditProtectionNumbers,
 } from './utils'
 import { statsAfterReset } from './dca/botStatsReset'
 import { oldStartDcaDealsFilter } from './dca/oldStartDealsFilter'
@@ -1552,6 +1558,34 @@ class Bot<T extends UserSchema = UserSchema> {
     return undefined
   }
 
+  /**
+   * Refuse a bot create/edit that leaves stop loss or take profit on with a
+   * percentage that does not parse (see checkDealEditProtectionNumbers). The
+   * GraphQL bot mutations ran no validation at all, and the REST validator
+   * cannot be reused there: it rejects keys and nulls the dashboard form sends.
+   * Returns null when the settings are fine.
+   */
+  protected botProtectionNumbersRefusal(
+    current: unknown,
+    patch: unknown,
+    vars?: BotVars | null,
+    skip: { skipSl?: boolean; skipTp?: boolean } = {},
+    label = '',
+  ) {
+    const check = checkDealEditProtectionNumbers(
+      (current ?? {}) as Partial<DCADealsSettings>,
+      (patch ?? {}) as Partial<DCADealsSettings>,
+      { boundPaths: (vars?.paths ?? []).map((p) => p.path), ...skip },
+    )
+    if (check.status === StatusEnum.ok) {
+      return null
+    }
+    return {
+      status: StatusEnum.notok as const,
+      reason: label ? `${label}: ${check.reason}` : check.reason,
+      data: null,
+    }
+  }
   protected entityNotFound(entity?: string) {
     return {
       status: StatusEnum.notok as const,
@@ -4163,6 +4197,14 @@ class Bot<T extends UserSchema = UserSchema> {
         data: null,
       }
     }
+    const numbersRefusal = this.botProtectionNumbersRefusal(
+      {},
+      preparedBot.data.settings,
+      preparedBot.data.vars,
+    )
+    if (numbersRefusal) {
+      return numbersRefusal
+    }
     const saveBotRequest = await this.dcaBotDb.createData(preparedBot.data)
     if (saveBotRequest.status === StatusEnum.ok) {
       if (cb) {
@@ -4587,6 +4629,14 @@ class Bot<T extends UserSchema = UserSchema> {
         data: null,
       }
     }
+    const numbersRefusal = this.botProtectionNumbersRefusal(
+      {},
+      preparedBot.data.settings,
+      preparedBot.data.vars,
+    )
+    if (numbersRefusal) {
+      return numbersRefusal
+    }
     const saveBotRequest = await this.comboBotDb.createData(preparedBot.data)
     if (saveBotRequest.status === StatusEnum.ok) {
       await updateRelatedBotsInVar(saveBotRequest?.data?.vars?.list ?? [])
@@ -4642,6 +4692,37 @@ class Bot<T extends UserSchema = UserSchema> {
         status: StatusEnum.notok,
         reason: 'Cannot create bot',
         data: null,
+      }
+    }
+    {
+      const skip = {
+        skipSl: !!settings.sharedSettings?.useSl,
+        skipTp: !!settings.sharedSettings?.useTp,
+      }
+      const numbersRefusal =
+        this.botProtectionNumbersRefusal(
+          {},
+          preparedLongBot.data.settings,
+          preparedLongBot.data.vars,
+          skip,
+          'Long bot',
+        ) ??
+        this.botProtectionNumbersRefusal(
+          {},
+          preparedShortBot.data.settings,
+          preparedShortBot.data.vars,
+          skip,
+          'Short bot',
+        ) ??
+        this.botProtectionNumbersRefusal(
+          {},
+          settings.sharedSettings,
+          null,
+          {},
+          'Hedge',
+        )
+      if (numbersRefusal) {
+        return numbersRefusal
       }
     }
     if (settings.sharedSettings?.useTp) {
@@ -4778,6 +4859,37 @@ class Bot<T extends UserSchema = UserSchema> {
         status: StatusEnum.notok,
         reason: 'Cannot create bot',
         data: null,
+      }
+    }
+    {
+      const skip = {
+        skipSl: !!settings.sharedSettings?.useSl,
+        skipTp: !!settings.sharedSettings?.useTp,
+      }
+      const numbersRefusal =
+        this.botProtectionNumbersRefusal(
+          {},
+          preparedLongBot.data.settings,
+          preparedLongBot.data.vars,
+          skip,
+          'Long bot',
+        ) ??
+        this.botProtectionNumbersRefusal(
+          {},
+          preparedShortBot.data.settings,
+          preparedShortBot.data.vars,
+          skip,
+          'Short bot',
+        ) ??
+        this.botProtectionNumbersRefusal(
+          {},
+          settings.sharedSettings,
+          null,
+          {},
+          'Hedge',
+        )
+      if (numbersRefusal) {
+        return numbersRefusal
       }
     }
     if (settings.sharedSettings?.useTp) {
@@ -5321,6 +5433,14 @@ class Bot<T extends UserSchema = UserSchema> {
       return this.entityNotFound('Bot')
     }
     const oldSettings = [bot.data.result].flat()[0]
+    const numbersRefusal = this.botProtectionNumbersRefusal(
+      oldSettings.settings,
+      settings,
+      vars ?? oldSettings.vars,
+    )
+    if (numbersRefusal) {
+      return numbersRefusal
+    }
     const set: { $set: Partial<DCABotSchema> } = {
       $set: { vars },
     }
@@ -5645,6 +5765,14 @@ class Bot<T extends UserSchema = UserSchema> {
       return this.entityNotFound('Bot')
     }
     const oldSettings = [bot.data.result].flat()[0]
+    const numbersRefusal = this.botProtectionNumbersRefusal(
+      oldSettings.settings,
+      settings,
+      vars ?? oldSettings.vars,
+    )
+    if (numbersRefusal) {
+      return numbersRefusal
+    }
     if (
       (settings.indicators ?? []).length === 0 &&
       oldSettings.settings.indicators.length === 0
@@ -5902,6 +6030,44 @@ class Bot<T extends UserSchema = UserSchema> {
     if (bot.status === StatusEnum.ok && bot.data && !bot.data.result) {
       return this.entityNotFound('Bot')
     }
+    {
+      const stored = bot.data.result as unknown as {
+        bots?: { _id: unknown; settings?: unknown; vars?: BotVars | null }[]
+        sharedSettings?: HedgeBotSettings
+      }
+      const shared = {
+        ...(stored.sharedSettings ?? {}),
+        ...(sharedSettings ?? {}),
+      } as HedgeBotSettings
+      const skip = { skipSl: !!shared.useSl, skipTp: !!shared.useTp }
+      const leg = (
+        l: { id: string; vars?: BotVars | null } & Record<string, unknown>,
+        label: string,
+      ) => {
+        const { id: legId, vars: legVars, ...legSettings } = l
+        const old = (stored.bots ?? []).find((b) => `${b._id}` === `${legId}`)
+        return this.botProtectionNumbersRefusal(
+          old?.settings,
+          legSettings,
+          legVars ?? old?.vars,
+          skip,
+          label,
+        )
+      }
+      const numbersRefusal =
+        (long ? leg(long, 'Long bot') : null) ??
+        (short ? leg(short, 'Short bot') : null) ??
+        this.botProtectionNumbersRefusal(
+          stored.sharedSettings,
+          sharedSettings,
+          null,
+          {},
+          'Hedge',
+        )
+      if (numbersRefusal) {
+        return numbersRefusal
+      }
+    }
     const queries: Promise<unknown>[] = []
 
     bot.data.result.bots.forEach((b) => {
@@ -6026,6 +6192,44 @@ class Bot<T extends UserSchema = UserSchema> {
     }
     if (bot.status === StatusEnum.ok && bot.data && !bot.data.result) {
       return this.entityNotFound('Bot')
+    }
+    {
+      const stored = bot.data.result as unknown as {
+        bots?: { _id: unknown; settings?: unknown; vars?: BotVars | null }[]
+        sharedSettings?: HedgeBotSettings
+      }
+      const shared = {
+        ...(stored.sharedSettings ?? {}),
+        ...(sharedSettings ?? {}),
+      } as HedgeBotSettings
+      const skip = { skipSl: !!shared.useSl, skipTp: !!shared.useTp }
+      const leg = (
+        l: { id: string; vars?: BotVars | null } & Record<string, unknown>,
+        label: string,
+      ) => {
+        const { id: legId, vars: legVars, ...legSettings } = l
+        const old = (stored.bots ?? []).find((b) => `${b._id}` === `${legId}`)
+        return this.botProtectionNumbersRefusal(
+          old?.settings,
+          legSettings,
+          legVars ?? old?.vars,
+          skip,
+          label,
+        )
+      }
+      const numbersRefusal =
+        (long ? leg(long, 'Long bot') : null) ??
+        (short ? leg(short, 'Short bot') : null) ??
+        this.botProtectionNumbersRefusal(
+          stored.sharedSettings,
+          sharedSettings,
+          null,
+          {},
+          'Hedge',
+        )
+      if (numbersRefusal) {
+        return numbersRefusal
+      }
     }
     const queries: Promise<unknown>[] = []
 
@@ -6771,6 +6975,50 @@ class Bot<T extends UserSchema = UserSchema> {
     }
   }
 
+  /**
+   * Ids (of `botIds`) that still have an open or starting deal — i.e. a deal
+   * that may hold a venue position. Read from the deals collection itself, so
+   * it is correct whether or not a worker has the bot loaded.
+   */
+  private async botsWithOpenDeals(
+    type: BotType.dca | BotType.combo,
+    botIds: string[],
+  ): Promise<BaseReturn<{ result: Set<string> }>> {
+    if (!botIds.length) {
+      return {
+        status: StatusEnum.ok,
+        reason: null,
+        data: { result: new Set() },
+      }
+    }
+    const search = {
+      botId: { $in: botIds },
+      status: { $in: [DCADealStatusEnum.open, DCADealStatusEnum.start] },
+    }
+    const deals =
+      type === BotType.combo
+        ? await this.comboDealsDb.readData<{ botId: string }>(
+            search,
+            { botId: 1 },
+            {},
+            true,
+          )
+        : await this.dcaDealsDb.readData<{ botId: string }>(
+            search,
+            { botId: 1 },
+            {},
+            true,
+          )
+    if (deals.status !== StatusEnum.ok) {
+      return deals
+    }
+    return {
+      status: StatusEnum.ok,
+      reason: null,
+      data: { result: new Set(deals.data.result.map((d) => `${d.botId}`)) },
+    }
+  }
+
   public async deleteBot(
     userId: string,
     id: string,
@@ -6791,6 +7039,19 @@ class Bot<T extends UserSchema = UserSchema> {
       )
     }
     if (type && type === BotType.dca) {
+      // Checked against the deals themselves, not the loaded bot's counters: a
+      // bot no worker holds still has deals that may hold a position.
+      const openDeals = await this.botsWithOpenDeals(BotType.dca, [id])
+      if (openDeals.status !== StatusEnum.ok) {
+        return openDeals
+      }
+      if (openDeals.data.result.size > 0) {
+        return {
+          status: StatusEnum.notok,
+          reason: 'Cannot delete bot with active deal',
+          data: null,
+        }
+      }
       const bot = this.dcaBots.find((b) => b.id === id && b.userId === userId)
       if (bot) {
         const getBot = await this.getDCABotFromDb(
@@ -6885,6 +7146,19 @@ class Bot<T extends UserSchema = UserSchema> {
       }
       return deleteBotRequest
     } else if (type && type === BotType.combo) {
+      // Checked against the deals themselves, not the loaded bot's counters: a
+      // bot no worker holds still has deals that may hold a position.
+      const openDeals = await this.botsWithOpenDeals(BotType.combo, [id])
+      if (openDeals.status !== StatusEnum.ok) {
+        return openDeals
+      }
+      if (openDeals.data.result.size > 0) {
+        return {
+          status: StatusEnum.notok,
+          reason: 'Cannot delete bot with active deal',
+          data: null,
+        }
+      }
       const bot = this.comboBots.find((b) => b.id === id && b.userId === userId)
       if (bot) {
         const getBot = await this.getComboBotFromDb(
@@ -9187,6 +9461,10 @@ class Bot<T extends UserSchema = UserSchema> {
     paperContext?: boolean,
     closeTrigger?: DCACloseTriggerEnum,
     actor?: ChangeTrailActor,
+    /** Spec 249 — how the person chose to close (close dialog). */
+    execution?: OrderExecution,
+    /** Spec 249 — a limit close at the person's own price. */
+    limitPrice?: number,
   ) {
     if (!this.useBots) {
       return await this.callExternalBotService<BaseReturn<string>>(
@@ -9201,6 +9479,8 @@ class Bot<T extends UserSchema = UserSchema> {
         paperContext,
         closeTrigger,
         actor,
+        execution,
+        limitPrice,
       )
     }
     const findDeal = await this.dcaDealsDb.readData({
@@ -9270,20 +9550,29 @@ class Bot<T extends UserSchema = UserSchema> {
         do: 'method',
         botType: BotType.dca,
         botId: findLocal.id,
-        method: 'closeDealById',
-        args: [
-          botId,
-          dealId,
-          type,
-          reopen,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          closeTrigger ?? DCACloseTriggerEnum.manual,
-        ],
+        method: execution ? 'closeDealByExecution' : 'closeDealById',
+        args: execution
+          ? [
+              botId,
+              dealId,
+              execution,
+              reopen,
+              closeTrigger ?? DCACloseTriggerEnum.manual,
+              limitPrice,
+            ]
+          : [
+              botId,
+              dealId,
+              type,
+              reopen,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              closeTrigger ?? DCACloseTriggerEnum.manual,
+            ],
       })
 
       // No confirmation event here. At this point the close has only been
@@ -9355,20 +9644,29 @@ class Bot<T extends UserSchema = UserSchema> {
             do: 'method',
             botType: BotType.dca,
             botId,
-            method: 'closeDealById',
-            args: [
-              botId,
-              dealId,
-              type,
-              reopen,
-              undefined,
-              undefined,
-              undefined,
-              undefined,
-              undefined,
-              undefined,
-              closeTrigger ?? DCACloseTriggerEnum.manual,
-            ],
+            method: execution ? 'closeDealByExecution' : 'closeDealById',
+            args: execution
+              ? [
+                  botId,
+                  dealId,
+                  execution,
+                  reopen,
+                  closeTrigger ?? DCACloseTriggerEnum.manual,
+                  limitPrice,
+                ]
+              : [
+                  botId,
+                  dealId,
+                  type,
+                  reopen,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  closeTrigger ?? DCACloseTriggerEnum.manual,
+                ],
           })
         },
         !!paperContext,
@@ -9428,6 +9726,32 @@ class Bot<T extends UserSchema = UserSchema> {
       return this.entityNotFound('Deal')
     }
     const botId = findDeal.data.result.botId
+
+    // Spec 248: a deal that never filled its entry (e.g. one spec 241 retired
+    // after the venue refused it) holds no position, so restoring it would
+    // leave an open deal with an empty ledger. Refuse before any write.
+    const dealOrders = await this.orderDb.readData(
+      { dealId } as any,
+      { orderId: 1, status: 1, executedQty: 1, origQty: 1, typeOrder: 1 },
+      {},
+      true,
+    )
+    if (dealOrders.status === StatusEnum.notok) {
+      return dealOrders
+    }
+    if (
+      !dealHoldsPosition({
+        orders: dealOrders.data.result ?? [],
+        avgPrice: findDeal.data.result.avgPrice,
+        levelsComplete: findDeal.data.result.levels?.complete,
+      })
+    ) {
+      return {
+        status: StatusEnum.notok as StatusEnum.notok,
+        reason: RESTORE_NEVER_OPENED_REASON,
+        data: null,
+      }
+    }
 
     // Reactivate the deal as a bare position: no DCA/TP/SL, close markers
     // cleared, status back to open.
@@ -9528,6 +9852,10 @@ class Bot<T extends UserSchema = UserSchema> {
     paperContext?: boolean,
     closeTrigger?: DCACloseTriggerEnum,
     actor?: ChangeTrailActor,
+    /** Spec 249 — how the person chose to close (close dialog). */
+    execution?: OrderExecution,
+    /** Spec 249 — a limit close at the person's own price. */
+    limitPrice?: number,
   ) {
     if (!this.useBots) {
       return await this.callExternalBotService<BaseReturn<string>>(
@@ -9542,6 +9870,8 @@ class Bot<T extends UserSchema = UserSchema> {
         paperContext,
         closeTrigger,
         actor,
+        execution,
+        limitPrice,
       )
     }
     const findDeal = await this.comboDealsDb.readData({
@@ -9611,20 +9941,29 @@ class Bot<T extends UserSchema = UserSchema> {
         do: 'method',
         botType: BotType.combo,
         botId,
-        method: 'closeDealById',
-        args: [
-          botId,
-          dealId,
-          type,
-          reopen,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          closeTrigger ?? DCACloseTriggerEnum.manual,
-        ],
+        method: execution ? 'closeDealByExecution' : 'closeDealById',
+        args: execution
+          ? [
+              botId,
+              dealId,
+              execution,
+              reopen,
+              closeTrigger ?? DCACloseTriggerEnum.manual,
+              limitPrice,
+            ]
+          : [
+              botId,
+              dealId,
+              type,
+              reopen,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              closeTrigger ?? DCACloseTriggerEnum.manual,
+            ],
       })
 
       // No confirmation event on dispatch — same defect as `closeDCADeal`: the
@@ -9693,20 +10032,29 @@ class Bot<T extends UserSchema = UserSchema> {
             do: 'method',
             botType: BotType.combo,
             botId,
-            method: 'closeDealById',
-            args: [
-              botId,
-              dealId,
-              type,
-              reopen,
-              undefined,
-              undefined,
-              undefined,
-              undefined,
-              undefined,
-              undefined,
-              closeTrigger ?? DCACloseTriggerEnum.manual,
-            ],
+            method: execution ? 'closeDealByExecution' : 'closeDealById',
+            args: execution
+              ? [
+                  botId,
+                  dealId,
+                  execution,
+                  reopen,
+                  closeTrigger ?? DCACloseTriggerEnum.manual,
+                  limitPrice,
+                ]
+              : [
+                  botId,
+                  dealId,
+                  type,
+                  reopen,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  undefined,
+                  closeTrigger ?? DCACloseTriggerEnum.manual,
+                ],
           })
         },
         !!paperContext,
@@ -11165,6 +11513,13 @@ class Bot<T extends UserSchema = UserSchema> {
     if (!findDeal.data.result) {
       return this.entityNotFound('Deal')
     }
+    const numbersCheck = checkDealEditProtectionNumbers(
+      findDeal.data.result.settings,
+      settings,
+    )
+    if (numbersCheck.status === StatusEnum.notok) {
+      return { ...numbersCheck, data: null }
+    }
     const botId = findDeal.data.result.botId
     const findLocal = this.dcaBots.find(
       (d) => d.id === botId && d.userId === userId,
@@ -11301,6 +11656,13 @@ class Bot<T extends UserSchema = UserSchema> {
     }
     if (!findDeal.data.result) {
       return this.entityNotFound('Deal')
+    }
+    const numbersCheck = checkDealEditProtectionNumbers(
+      findDeal.data.result.settings,
+      settings,
+    )
+    if (numbersCheck.status === StatusEnum.notok) {
+      return { ...numbersCheck, data: null }
     }
     const botId = findDeal.data.result.botId
     const findLocal = this.comboBots.find(
@@ -15263,11 +15625,41 @@ class Bot<T extends UserSchema = UserSchema> {
     if (combo.status !== StatusEnum.ok) {
       return logger.error(combo.reason)
     }
-    const botIds = [
-      ...grid.data.result.map((r) => r._id.toString()),
-      ...trading.data.result.map((r) => r._id.toString()),
-      ...combo.data.result.map((r) => r._id.toString()),
-    ]
+    // A soft-deleted bot whose deals still hold a position must not be purged:
+    // the cascade below would erase the only record of that position. Drop
+    // such bots from this run and log them; they are retried next run.
+    const tradingOpen = await this.botsWithOpenDeals(
+      BotType.dca,
+      trading.data.result.map((r) => `${r._id}`),
+    )
+    if (tradingOpen.status !== StatusEnum.ok) {
+      return logger.error(tradingOpen.reason)
+    }
+    const comboOpen = await this.botsWithOpenDeals(
+      BotType.combo,
+      combo.data.result.map((r) => `${r._id}`),
+    )
+    if (comboOpen.status !== StatusEnum.ok) {
+      return logger.error(comboOpen.reason)
+    }
+    const held = [...tradingOpen.data.result, ...comboOpen.data.result]
+    if (held.length) {
+      logger.warn(
+        `premanenetlyDeleteBots | skipped ${held.length} bot(s) with open deals: ${held.join(', ')}`,
+      )
+    }
+    trading.data.result = trading.data.result.filter(
+      (r) => !tradingOpen.data.result.has(`${r._id}`),
+    )
+    trading.data.count = trading.data.result.length
+    combo.data.result = combo.data.result.filter(
+      (r) => !comboOpen.data.result.has(`${r._id}`),
+    )
+    combo.data.count = combo.data.result.length
+    const gridIds = grid.data.result.map((r) => r._id.toString())
+    const tradingIds = trading.data.result.map((r) => r._id.toString())
+    const comboIds = combo.data.result.map((r) => r._id.toString())
+    const botIds = [...gridIds, ...tradingIds, ...comboIds]
     // Cold-archived bots have their orders/transactions in ClickHouse, not
     // Mongo, so the Mongo cascade below deletes nothing for them — GC the CH
     // rows too (design §1b). Batched: ONE DELETE WHERE botId IN(…), idempotent.
@@ -15356,21 +15748,27 @@ class Bot<T extends UserSchema = UserSchema> {
       }
       result = `${result}Combo transactions: ${comboTransactions.reason}, `
       if (trading.data.count > 0) {
-        const tradingDelete = await this.dcaBotDb.deleteManyData(filter)
+        const tradingDelete = await this.dcaBotDb.deleteManyData({
+          _id: { $in: tradingIds },
+        })
         if (tradingDelete.status !== StatusEnum.ok) {
           return logger.error(tradingDelete.reason)
         }
         result = `${result}Trading: ${tradingDelete.reason}, `
       }
       if (combo.data.count > 0) {
-        const comboDelete = await this.comboBotDb.deleteManyData(filter)
+        const comboDelete = await this.comboBotDb.deleteManyData({
+          _id: { $in: comboIds },
+        })
         if (comboDelete.status !== StatusEnum.ok) {
           return logger.error(comboDelete.reason)
         }
         result = `${result}Combo: ${comboDelete.reason}, `
       }
       if (grid.data.count > 0) {
-        const gridDelete = await this.botDb.deleteManyData(filter)
+        const gridDelete = await this.botDb.deleteManyData({
+          _id: { $in: gridIds },
+        })
         if (gridDelete.status !== StatusEnum.ok) {
           return logger.error(gridDelete.reason)
         }

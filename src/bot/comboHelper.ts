@@ -1,4 +1,5 @@
 import Big from 'big.js'
+import { estimatedFeeRate } from './placedOrderType'
 import { withExchangeCaller } from '../exchange/requestContext'
 import type {
   ComboBotSchema,
@@ -91,13 +92,16 @@ import type { ComboTpSolveInput } from './combo/tpSolve'
 import { levelOf, reanchorLevelAfterFill } from './combo/reanchorAfterFill'
 import { wasRestingWhenCanceled } from './combo/gridCancelRested'
 import { hasCollapsedLevels, maxDistinctLevels } from './combo/subTickLadder'
+import { planRestingExitTrim } from './combo/restingExitTrim'
 import {
   baseGridBelowMinimumBudget,
+  gridLevelBelowExchangeMin,
   notEnoughBalanceNewDeal,
   standingConditionKey,
 } from './conditionLatch'
 import { gridBudgetVerdict, gridBudgetRefusalMessage } from './gridBudgetGuard'
 import { capLadderPlacements } from './ladderPlacementCap'
+import { isOutOfLevelBudget, levelBudgetFactor } from './combo/ladderLevelBudget'
 import type { MinOrderFloor, MinOrderViolation } from './minOrderFloor'
 import { v4 } from 'uuid'
 import { bookReduceFundsFill } from './dca/reduceFundsFill'
@@ -122,8 +126,42 @@ import {
   capRefillExitLines,
 } from './combo/comboDealFunds'
 import type { ComboFundsDirection } from './combo/comboDealFunds'
+import {
+  GRID_SHORTFALL_HOLD_MS,
+  dealPositionFingerprint,
+  gridLevelKey,
+  isVenueShortfall,
+  venueShortfallMessage,
+  type GridShortfallHold,
+} from './combo/gridShortfallHold'
+import {
+  dealFreeFunds,
+  fitLevelsToVenueMinimum,
+  venueMinimumRefusalMessage,
+} from './combo/gridVenueMinimum'
+import { RetryBackoff } from './retryBackoff'
 
-const mutex = new IdMutex()
+/**
+ * The Combo engine's per-deal locks (`${botId}update${dealId}` and the rest).
+ * Exported so a subclass that overrides a locked method takes the SAME lock:
+ * an override does not inherit its parent's decorator, and a second
+ * `IdMutex` with the same key would not exclude the methods locked here.
+ */
+export const comboMutex = new IdMutex()
+const mutex = comboMutex
+
+/**
+ * Spec `266` §1.1.2: one shortfall warning per deal per episode. Only `record`
+ * (whose `attempt` says whether the user was told already) and `clear` (a
+ * reading without a shortfall ends the episode) are used. A day of memory,
+ * because the readings come at most every `GRID_SHORTFALL_HOLD_MS`.
+ */
+const gridShortfallNotice = new RetryBackoff({
+  namespace: 'gsn',
+  minMs: GRID_SHORTFALL_HOLD_MS,
+  maxMs: GRID_SHORTFALL_HOLD_MS,
+  memoryMs: 24 * 60 * 60 * 1000,
+})
 const mutexConcurrently = new IdMutex(300)
 
 export type FullMinigrid = {
@@ -187,6 +225,14 @@ function createComboBotHelper<
     private closeRequested: Set<string> = new Set()
     /** Spec `175`: deals whose venue position is being asked about right now. */
     private flatProbeRunning: Set<string> = new Set()
+    /**
+     * Spec `266`: closing grid levels held back per deal, because the venue
+     * holds less than the deal records and refuses them. In memory only: a
+     * reload sends them once more and a refusal re-holds them.
+     */
+    gridShortfallHolds: Map<string, GridShortfallHold> = new Map()
+    /** Spec `266`: levels refused while that deal's probe is running. */
+    private gridShortfallRefused: Map<string, Set<string>> = new Map()
     /**
      * Spec `235`: pending re-checks of a MARKET base entry whose placement
      * answer was not FILLED, one per deal. Cleared by `clearClassProperties`.
@@ -672,10 +718,7 @@ function createComboBotHelper<
         this.endMethod(_id)
         return
       }
-      const fee =
-        order.type === OrderTypeEnum.market
-          ? ((await this.getUserFee(pair))?.taker ?? 0)
-          : ((await this.getUserFee(pair))?.maker ?? 0)
+      const fee = estimatedFeeRate(order, await this.getUserFee(pair))
       const sellDisplacement = fee * 2
       const profitCurrency = settings.futures
         ? 'quote'
@@ -2050,6 +2093,49 @@ function createComboBotHelper<
       }
       this.deleteMinigrid(minigrid.schema._id, false)
       await this.setToRedis('minigrids', this.allMinigrids)
+      // Spec 259: the grid's own resting orders go with it, including any the
+      // in-memory grid lost track of while fills raced each other; once more a
+      // moment later for an order still in flight at the close.
+      const closedId = `${minigrid.schema._id}`
+      await this.cancelOrdersOfClosedMinigrid(closedId)
+      this.scheduleClosedMinigridSweep(closedId)
+    }
+    /**
+     * Cancel every grid order still resting for a minigrid that has closed.
+     * Spec 259.
+     */
+    protected async cancelOrdersOfClosedMinigrid(minigridId: string) {
+      const active = this.getMinigrid(minigridId)
+      if (
+        active &&
+        active.schema.status !== ComboMinigridStatusEnum.closed
+      ) {
+        return
+      }
+      const left = this.getOrdersByStatusAndDealId({
+        status: ['NEW', 'PARTIALLY_FILLED'],
+      }).filter(
+        (o) =>
+          o.typeOrder === TypeOrderEnum.dealGrid &&
+          `${o.minigridId}` === minigridId,
+      )
+      for (const o of left) {
+        this.handleLog(
+          `Cancel order ${o.clientOrderId} ${o.side} ${o.price}: its minigrid ${minigridId} closed`,
+        )
+        await this.cancelOrderOnExchange(o)
+      }
+    }
+    @RunWithDelay(
+      (minigridId: string) => `closedMinigridSweep-${minigridId}`,
+      5000,
+    )
+    scheduleClosedMinigridSweep(minigridId: string) {
+      this.cancelOrdersOfClosedMinigrid(minigridId).catch((e) =>
+        this.handleWarn(
+          `Cannot cancel orders of closed minigrid ${minigridId}: ${(e as Error)?.message ?? e}`,
+        ),
+      )
     }
     private async processCloseMinigrid(minigridId: string) {
       this.handleLog(`Close minigrid ${minigridId}`)
@@ -2090,10 +2176,15 @@ function createComboBotHelper<
         this.emit('bot settings update', data)
       }
     }
+    /** Spec `279`: the combo cost-basis fold, up to `time`. */
+    protected override async foldedAvgAsOf(dealId: string, time: number) {
+      return (await this.avgPrice(dealId, dealId, undefined, time)).real
+    }
     private async avgPrice(
       dealToSearch: string,
       dealId?: string,
       minigridId?: string,
+      asOf?: number,
     ): Promise<{ real: number; display: number }> {
       if (this.futures) {
         let filledDealOrder = this.getOrdersByStatusAndDealId({
@@ -2102,6 +2193,8 @@ function createComboBotHelper<
         }).filter(
           (o) =>
             (dealId ? true : o.minigridId === minigridId) &&
+            // `asOf`: the position as it stood then (spec `279`).
+            !(asOf !== undefined && +o.updateTime > asOf) &&
             (o.typeOrder === TypeOrderEnum.dealRegular ||
               o.typeOrder === TypeOrderEnum.dealStart ||
               o.typeOrder === TypeOrderEnum.dealGrid ||
@@ -2755,8 +2848,15 @@ function createComboBotHelper<
         }
         findDeal.previousOrders = findDeal.currentOrders
         const lowestLevel = await this.getDealLowestlevel(dealId)
+        // Never lowered by a fill. When several levels fill in one burst they
+        // are booked out of level order and before their minigrids exist, so a
+        // shallower fill booked after a deeper one would otherwise drop the
+        // deal back below the deeper level and re-place it. Only closeMinigrid
+        // re-opens a level.
+        const filledFloor = findDeal.deal.lastFilledLevel ?? 0
         if (lowestLevel && !isNaN(lowestLevel)) {
           findDeal.deal.lastFilledLevel = Math.max(
+            filledFloor,
             lowestLevel,
             order.dcaLevel ?? findDeal.deal.levels.complete,
           )
@@ -2765,9 +2865,10 @@ function createComboBotHelper<
             findDeal.deal.lastFilledLevel ?? findDeal.deal.levels.complete,
           )
         } else {
-          findDeal.deal.lastFilledLevel = order.dcaLevel
-            ? order.dcaLevel
-            : findDeal.deal.levels.complete
+          findDeal.deal.lastFilledLevel = Math.max(
+            filledFloor,
+            order.dcaLevel ? order.dcaLevel : findDeal.deal.levels.complete,
+          )
         }
         findDeal.currentOrders = await this.createCurrentDealOrders(
           findDeal.deal.symbol.symbol,
@@ -3196,6 +3297,10 @@ function createComboBotHelper<
         }
         return
       }
+      // Spec `249`: a LIMIT remainder sweep of a closed deal, cancelled.
+      if (await this.retryCanceledLimitRemainderSweep(order)) {
+        return
+      }
       if (order.typeOrder !== TypeOrderEnum.dealGrid) {
         return
       }
@@ -3255,31 +3360,10 @@ function createComboBotHelper<
       // level that rested and was then cancelled on the venue (its cancel-all,
       // or the user on the exchange) is still part of the ladder: pruning it
       // left a minigrid whose levels were all cancelled with none at all,
-      // holding what it bought with nothing to sell it back. Keep it and send
-      // it again, as `checkOrders` does for a cancelled order on a restart.
-      // Spec 179.
+      // holding what it bought with nothing to sell it back. It stays, and
+      // `MainBot.noteVenueCancel` places it again through
+      // {@link ComboBot#replaceVenueCanceled}. Spec 179, spec 247.
       if (wasRestingWhenCanceled(order)) {
-        const level = findMinigrid?.currentOrders.find(isCanceledLevel)
-        const deal = this.getDeal(order.dealId)
-        if (
-          level &&
-          deal &&
-          deal.deal.status === DCADealStatusEnum.open &&
-          findMinigrid?.schema.status !== ComboMinigridStatusEnum.closed
-        ) {
-          this.handleLog(
-            `Grid order ${order.clientOrderId} was cancelled on the exchange after resting, placing ${level.side} ${level.price} again`,
-          )
-          // Not awaited: the order queue is not held while it is placed.
-          this.placeOrders(this.botId, deal.deal.symbol.symbol, deal.deal._id, {
-            new: [{ ...level, newClientOrderId: this.getOrderId('CMB-GR') }],
-            cancel: [],
-          }).catch((e) =>
-            this.handleWarn(
-              `Cannot place grid level again after ${order.clientOrderId}: ${(e as Error)?.message ?? e}`,
-            ),
-          )
-        }
         return
       }
       let pruned = false
@@ -3329,6 +3413,81 @@ function createComboBotHelper<
         // is the expensive part of the method. Spec 077 §4.4.
         await this.updateAssets(order.dealId)
       }
+    }
+
+    /**
+     * Combo grid levels are placed back when the venue cancels them after
+     * they rested, on top of the safety orders the DCA engine opts in.
+     * Spec 179, spec 247.
+     */
+    protected override replacesVenueCancel(order: Order): boolean {
+      return (
+        (order.typeOrder === TypeOrderEnum.dealGrid && !!order.dealId) ||
+        super.replacesVenueCancel(order)
+      )
+    }
+
+    /**
+     * Send a venue-cancelled grid level again when its minigrid still has it,
+     * the deal is open and the minigrid is not closed. Matched by LEVEL
+     * (minigrid, side, price, qty), not client order id: the ladder is
+     * regenerated with fresh ids on every fill. Skipped when an order already
+     * rests at that level. Safety orders go to the DCA engine. Spec 179 §4,
+     * spec 247.
+     */
+    protected override async replaceVenueCanceled(
+      order: Order,
+    ): Promise<boolean> {
+      if (order.typeOrder !== TypeOrderEnum.dealGrid) {
+        return super.replaceVenueCanceled(order)
+      }
+      const price = +order.origPrice
+      const qty = +order.origQty
+      const stillResting = this.getOrdersByStatusAndDealId({
+        dealId: order.dealId,
+        status: ['NEW', 'PARTIALLY_FILLED'],
+      }).some(
+        (o) =>
+          o.typeOrder === TypeOrderEnum.dealGrid &&
+          o.minigridId === order.minigridId &&
+          o.side === order.side &&
+          +o.origPrice === price &&
+          +o.origQty === qty,
+      )
+      if (stillResting) {
+        return false
+      }
+      const findMinigrid = this.getMinigrid(order.minigridId)
+      const level = findMinigrid?.currentOrders.find(
+        (o) =>
+          o.type === TypeOrderEnum.dealGrid &&
+          o.minigridId === order.minigridId &&
+          o.price === price &&
+          o.qty === qty &&
+          o.side === order.side,
+      )
+      const deal = this.getDeal(order.dealId)
+      if (
+        !level ||
+        !deal ||
+        deal.deal.status !== DCADealStatusEnum.open ||
+        findMinigrid?.schema.status === ComboMinigridStatusEnum.closed
+      ) {
+        return false
+      }
+      this.handleLog(
+        `Grid order ${order.clientOrderId} was cancelled on the exchange after resting, placing ${level.side} ${level.price} again`,
+      )
+      await this.placeOrders(
+        this.botId,
+        deal.deal.symbol.symbol,
+        deal.deal._id,
+        {
+          new: [{ ...level, newClientOrderId: this.getOrderId('CMB-GR') }],
+          cancel: [],
+        },
+      )
+      return true
     }
 
     @IdMute(mutex, (order: Order) => `${order.botId}update${order.dealId}`)
@@ -4115,8 +4274,7 @@ function createComboBotHelper<
         !dealId ||
         order.typeOrder !== TypeOrderEnum.dealGrid ||
         order.side !== closingSide ||
-        !this.isPositionAlreadyClosedReason(reason) ||
-        this.flatProbeRunning.has(dealId)
+        !this.isPositionAlreadyClosedReason(reason)
       ) {
         return
       }
@@ -4127,6 +4285,21 @@ function createComboBotHelper<
         deal.closeBySl ||
         this.isDealClosing(dealId)
       ) {
+        return
+      }
+      // Spec `266` §1.1.4: the venue already said it holds less than this
+      // deal records; this level is one more it cannot take.
+      const level = gridLevelKey(order)
+      const hold = this.validGridShortfallHold(deal)
+      if (hold) {
+        hold.levels.add(level)
+        return
+      }
+      const refusedByDeal = (this.gridShortfallRefused ??= new Map())
+      const refused = refusedByDeal.get(dealId) ?? new Set()
+      refused.add(level)
+      refusedByDeal.set(dealId, refused)
+      if (this.flatProbeRunning.has(dealId)) {
         return
       }
       this.flatProbeRunning.add(dealId)
@@ -4149,6 +4322,10 @@ function createComboBotHelper<
             this.handleLog(
               `Close deal ${dealId}: no venue position left for its grid orders`,
             )
+            // Spec `277` §1.2: the close order this sends is refused for the
+            // same reason, and that refusal must settle the deal as closed
+            // outside the bot, not as a completed base minigrid.
+            this.markPositionClosedOutside(dealId)
             await this.closeDealById(
               this.botId,
               dealId,
@@ -4163,9 +4340,305 @@ function createComboBotHelper<
               DCACloseTriggerEnum.base,
             )
           },
+          (heldQty) => this.holdShortfallGridLevels(dealId, heldQty),
         )
       } finally {
         this.flatProbeRunning.delete(dealId)
+        this.gridShortfallRefused?.delete(dealId)
+      }
+    }
+
+    /**
+     * Spec `266` §1.1.2/§1.1.3. The venue answered that it holds `heldQty` for
+     * the deal. If that is less than the deal records, hold back the closing
+     * levels it refused and tell the user once. The deal's books are not
+     * touched, and a reading without a shortfall ends the episode.
+     */
+    private async holdShortfallGridLevels(dealId: string, heldQty: number) {
+      const deal = this.getDeal(dealId)
+      if (!deal) {
+        return
+      }
+      const dealBase = deal.deal.currentBalances?.base
+      if (!isVenueShortfall(heldQty, dealBase)) {
+        await gridShortfallNotice.clear([this.botId, dealId])
+        return
+      }
+      const levels = this.gridShortfallRefused?.get(dealId) ?? new Set<string>()
+      const until = Date.now() + GRID_SHORTFALL_HOLD_MS
+      ;(this.gridShortfallHolds ??= new Map()).set(dealId, {
+        fingerprint: dealPositionFingerprint(deal.deal),
+        until,
+        levels,
+      })
+      const symbol = deal.deal.symbol.symbol
+      const exchange = `${this.data?.exchange ?? ''}`
+      const dealQty = Math.abs(dealBase ?? 0)
+      this.handleLog(
+        `Deal ${dealId}: ${exchange} holds ${heldQty} ${symbol}, the deal records ${dealQty} — not re-sending ${levels.size} refused grid level(s) until ${new Date(until).toISOString()} or the deal's position changes`,
+      )
+      const notice = await gridShortfallNotice.record(
+        [this.botId, dealId],
+        `${heldQty}/${dealQty}`,
+      )
+      if (notice.attempt === 1 && this.shouldProceed()) {
+        this.botEventDb.createData({
+          userId: this.userId,
+          botId: this.botId,
+          event: 'Deal',
+          botType: this.botType,
+          description: venueShortfallMessage({
+            dealId,
+            symbol,
+            exchange,
+            venueQty: heldQty,
+            dealQty,
+          }),
+          paperContext: !!this.data?.paperContext,
+          deal: dealId,
+          symbol,
+          type: MessageTypeEnum.warning,
+        })
+      }
+    }
+
+    /**
+     * Spec `266` §1.1.5: the deal's hold, or nothing once its position or
+     * completed levels changed or its time ran out.
+     */
+    private validGridShortfallHold(
+      deal: FullDeal<ExcludeDoc<ComboDealsSchema>>,
+    ): GridShortfallHold | undefined {
+      const dealId = `${deal.deal._id}`
+      const hold = (this.gridShortfallHolds ??= new Map()).get(dealId)
+      if (!hold) {
+        return
+      }
+      if (
+        hold.until <= Date.now() ||
+        hold.fingerprint !== dealPositionFingerprint(deal.deal)
+      ) {
+        this.gridShortfallHolds.delete(dealId)
+        return
+      }
+      return hold
+    }
+
+    /**
+     * Spec `266` §1.1.3/§1.1.5. Drops the held closing levels from a placement
+     * pass; everything else goes to the parent unchanged. A pass that cancels
+     * a closing grid order changes the resting reduce-only total, so it ends
+     * the hold instead.
+     */
+    protected override async placeOrdersHoldingDealLock(
+      botId: string,
+      symbol: string,
+      dealId: string,
+      orders: { new: Grid[]; cancel: Grid[] },
+      opts?: { afterTerminalCloseRefusal?: boolean },
+    ): Promise<void | Order> {
+      const deal = this.getDeal(dealId)
+      const hold = deal ? this.validGridShortfallHold(deal) : undefined
+      if (hold) {
+        const closingSide = this.isLong ? OrderSideEnum.sell : OrderSideEnum.buy
+        const isClosingGrid = (g: Grid) =>
+          g.type === TypeOrderEnum.dealGrid && g.side === closingSide
+        if (orders.cancel.some(isClosingGrid)) {
+          this.gridShortfallHolds.delete(dealId)
+        } else {
+          const held = orders.new.filter(
+            (g) => isClosingGrid(g) && hold.levels.has(gridLevelKey(g)),
+          )
+          if (held.length) {
+            const heldIds = new Set(held.map((g) => g.newClientOrderId))
+            for (const g of held) {
+              if (g.minigridId) {
+                this.pendingOrdersList.set(
+                  g.minigridId,
+                  (this.pendingOrdersList.get(g.minigridId) ?? []).filter(
+                    (o) => o.newClientOrderId !== g.newClientOrderId,
+                  ),
+                )
+              }
+            }
+            this.handleDebug(
+              `Deal ${dealId}: ${held.length} grid level(s) not sent, the exchange holds less than the deal records (until ${new Date(hold.until).toISOString()})`,
+            )
+            orders = {
+              ...orders,
+              new: orders.new.filter((g) => !heldIds.has(g.newClientOrderId)),
+            }
+          }
+        }
+      }
+      orders = await this.fitGridLevelsToVenueMinimum(symbol, dealId, orders)
+      return super.placeOrdersHoldingDealLock(
+        botId,
+        symbol,
+        dealId,
+        orders,
+        opts,
+      )
+    }
+
+    /**
+     * Spec `312`. A minigrid line keeps the size it was given when the minigrid
+     * was built, and a restart sends it at that size again. When the venue's
+     * minimum has risen since, the line is checked here, before it is sent:
+     *
+     * - spot: raised to the minimum when the deal's free funds pay for the
+     *   difference (the minigrid line is resized with it, as the grid
+     *   generator would have sized it);
+     * - otherwise (futures, or not enough free funds): not sent, and the user
+     *   is told once per pair until the condition clears.
+     *
+     * Fail-open (send as before) when the venue's minimum is unknown or the
+     * check throws.
+     */
+    private async fitGridLevelsToVenueMinimum(
+      symbol: string,
+      dealId: string,
+      orders: { new: Grid[]; cancel: Grid[] },
+    ): Promise<{ new: Grid[]; cancel: Grid[] }> {
+      // Coin-margined lines are whole contracts, not base: not checked here.
+      if (this.coinm) {
+        return orders
+      }
+      const levels = orders.new.filter(
+        (g) => g.type === TypeOrderEnum.dealGrid && g.qty > 0,
+      )
+      if (!levels.length) {
+        return orders
+      }
+      const key = standingConditionKey(gridLevelBelowExchangeMin, symbol)
+      try {
+        const ed = await this.getExchangeInfo(symbol)
+        if (!ed) {
+          return orders
+        }
+        const minQty = +(ed.baseAsset?.minAmount ?? 0) || 0
+        const minNotional = +(ed.quoteAsset?.minAmount ?? 0) || 0
+        if (!(minQty > 0) && !(minNotional > 0)) {
+          return orders
+        }
+        const step = (await this.comboExitLotStep(symbol)) ?? 0
+        const minimum = { minQty, minNotional, step }
+        const deal = this.getDeal(dealId)
+        const live = this.comboLiveMinigrids(dealId)
+        const free = dealFreeFunds({
+          currentBalances: deal?.deal.currentBalances ?? { base: 0, quote: 0 },
+          committed: [
+            ...live.flatMap((m) => m.currentOrders),
+            ...this.getOrdersByStatusAndDealId({
+              status: ['NEW', 'PARTIALLY_FILLED'],
+              dealId,
+            })
+              .filter((o) => o.typeOrder !== TypeOrderEnum.dealGrid)
+              .map((o) => ({
+                side: o.side,
+                price: +o.price,
+                qty: +o.origQty - (+o.executedQty || 0),
+              })),
+            ...orders.new.filter((g) => g.type !== TypeOrderEnum.dealGrid),
+          ],
+        })
+        const fit = fitLevelsToVenueMinimum({
+          levels: levels.map((g) => ({
+            id: g.newClientOrderId,
+            side: g.side,
+            price: g.price,
+            qty: g.qty,
+          })),
+          minimum,
+          free,
+          canRaise: !this.futures,
+        })
+        if (!fit.refused.length) {
+          this.standingConditionLatch.clear(key)
+        }
+        if (!fit.raised.length && !fit.refused.length) {
+          return orders
+        }
+        const byId = new Map(levels.map((g) => [g.newClientOrderId, g]))
+        const touched = new Set<FullMinigrid>()
+        for (const r of fit.raised) {
+          const g = byId.get(r.id)
+          if (!g) {
+            continue
+          }
+          const levelKey = gridLevelKey(g)
+          g.qty = r.to
+          const m = live.find((l) => `${l.schema._id}` === `${g.minigridId}`)
+          const line = m?.currentOrders.find((l) => gridLevelKey(l) === levelKey)
+          if (m && line) {
+            line.qty = r.to
+            touched.add(m)
+          }
+          for (const p of this.pendingOrdersList.get(`${g.minigridId}`) ?? []) {
+            if (p.newClientOrderId === g.newClientOrderId) {
+              p.qty = r.to
+            }
+          }
+          this.handleDebug(
+            `Deal ${dealId}: grid level ${g.side} @${g.price} raised from ${r.from} to ${r.to}, the exchange minimum`,
+          )
+        }
+        for (const m of touched) {
+          const currentBalances = this.calculateMinigridBalances(
+            m.currentOrders,
+          )
+          m.schema.currentBalances = currentBalances
+          m.schema.assets = { used: currentBalances, required: currentBalances }
+          this.setMinigrid(m)
+          await this.saveMinigrid(m, {
+            currentBalances: m.schema.currentBalances,
+            assets: m.schema.assets,
+          })
+        }
+        if (!fit.refused.length) {
+          return orders
+        }
+        const refusedIds = new Set(fit.refused.map((r) => r.id))
+        for (const g of levels) {
+          if (refusedIds.has(g.newClientOrderId) && g.minigridId) {
+            this.pendingOrdersList.set(
+              `${g.minigridId}`,
+              (this.pendingOrdersList.get(`${g.minigridId}`) ?? []).filter(
+                (o) => o.newClientOrderId !== g.newClientOrderId,
+              ),
+            )
+          }
+        }
+        this.handleDebug(
+          `Deal ${dealId}: ${fit.refused.length} grid level(s) not sent, below the exchange minimum ${minQty} / ${minNotional}`,
+        )
+        if (this.standingConditionLatch.shouldReport(key, +new Date())) {
+          this.handleErrors(
+            venueMinimumRefusalMessage({
+              pair: symbol,
+              dealId,
+              refused: fit.refused,
+              minimum,
+              futures: this.futures,
+            }),
+            'placeOrders',
+            '',
+            false,
+            true,
+            true,
+            false,
+            symbol,
+          )
+        }
+        return {
+          ...orders,
+          new: orders.new.filter((g) => !refusedIds.has(g.newClientOrderId)),
+        }
+      } catch (e) {
+        this.handleWarn(
+          `Deal ${dealId}: exchange minimum check of grid levels skipped: ${(e as Error)?.message ?? e}`,
+        )
+        return orders
       }
     }
     override clearClassProperties(clearRedis = false, start = false) {
@@ -4176,6 +4649,8 @@ function createComboBotHelper<
       this.usedOrderId = new Map()
       this.closesRunning = new Map()
       this.closeRequested = new Set()
+      this.gridShortfallHolds = new Map()
+      this.gridShortfallRefused = new Map()
       for (const timer of (this.marketEntryRecheckTimers ?? new Map()).values()) {
         clearTimeout(timer)
       }
@@ -4268,23 +4743,45 @@ function createComboBotHelper<
       }
     }
 
+    override async processFilledOrder(order: Order): Promise<void> {
+      const funds = await this.routeFilledOrder(order)
+      if (funds) {
+        // Awaited so the request that sent a synchronously filled order
+        // returns only once the deal is booked and its book rebuilt. Booked
+        // OUTSIDE the processing lock: the booking takes this deal's update
+        // lock, and a holder of that lock (a regular or grid fill, a funds
+        // rebuild) re-enters processing through its cancel loop
+        // (`placeOrders` → `handleUnknownOrder`) for an order its cancel
+        // finds FILLED. Holding the processing lock while waiting for the
+        // update lock takes the two in opposite orders, and the mutex has no
+        // timeout, so the deal would stop processing for good.
+        await this.bookComboFunds(funds)
+      }
+    }
+
+    /**
+     * The body of `processFilledOrder`, under the per-deal processing lock.
+     * Routes the fill to its handler and returns a funds fill to book, which
+     * the caller books once this lock is released.
+     */
     @IdMute(
       mutex,
       (order: Order) =>
         `${order.botId}process${order.symbol}${order.dealId ?? ''}`,
     )
-    override async processFilledOrder(order: Order): Promise<void> {
+    private async routeFilledOrder(order: Order): Promise<Order | null> {
       if (!this.shouldProceed()) {
         this.handleLog(
           this.notProceedMessage(`processFilledOrder ${order.clientOrderId}`),
         )
-        return
+        return null
       }
       if (!this.loadingComplete) {
         this.runAfterLoadingQueue.push(() =>
           this.processFilledOrder.bind(this)(order),
         )
-        return this.handleLog('Loading not complete yet')
+        this.handleLog('Loading not complete yet')
+        return null
       }
       this.handleLog(
         `Processing ${order.clientOrderId} ${order.typeOrder} ${order.dcaLevel}`,
@@ -4317,16 +4814,9 @@ function createComboBotHelper<
         this.comboFundsSettled.add(
           (funds.addFundsId || funds.reduceFundsId) as string,
         )
-        // Awaited so the request that sent a synchronously filled order
-        // returns only once the deal is booked and its book rebuilt. The
-        // booking takes this deal's update lock while this method holds the
-        // processing lock. A grid rebuild holds the update lock and reaches
-        // here through its cancel loop (`placeOrders` → `handleUnknownOrder`)
-        // for any order its cancel finds FILLED — so a funds order must never
-        // be in a rebuild's cancel set (`findOrderForGrid`), or the two locks
-        // are taken in opposite orders and the deal stops processing.
-        await this.bookComboFunds(funds)
-        return
+        // Booked by `processFilledOrder` once this lock is released. A funds
+        // order is still never in a rebuild's cancel set (`findOrderForGrid`).
+        return funds
       }
       const getSet = dealId
         ? (this.processedFilled.get(dealId) ?? new Set<string>())
@@ -4335,7 +4825,7 @@ function createComboBotHelper<
         this.processedFilled.set(dealId, getSet.add(clientOrderId))
         // Spec `225`: a remainder sweep re-placed as LIMIT on a closed deal.
         if (await this.bookLimitRemainderSweep(order)) {
-          return
+          return null
         }
         if (
           order.typeOrder === TypeOrderEnum.dealTP &&
@@ -4364,6 +4854,7 @@ function createComboBotHelper<
       } else {
         this.handleLog(`Order ${clientOrderId} was already processed`)
       }
+      return null
     }
     /**
      * Main-app spec 047 — add funds to a Combo deal: every rung (base order and
@@ -4911,7 +5402,11 @@ function createComboBotHelper<
         // Realized at the deal's average, as a DCA reduce is. Fees are in
         // `fullFee`, recomputed from the fills below.
         const profitBase = await this.profitBase(d.deal)
-        const avg = d.deal.avgPrice
+        // A partial liquidation booked after later entries is realised at
+        // the average held when it happened (spec `279`).
+        const avg =
+          this.liquidationRealiseAvg?.get(order.clientOrderId) ||
+          d.deal.avgPrice
         if (avg > 0 && executed > 0) {
           const total = !profitBase
             ? this.isLong
@@ -5337,6 +5832,107 @@ function createComboBotHelper<
       if (after < before) {
         this.handleLog(
           `Deal ${dealId}: resting exit lines ${before} over the position ${position}, trimmed to ${after}`,
+        )
+      }
+    }
+
+    /**
+     * Spec 048 §3.6: the restart and start reconciles pair a line with a
+     * resting order on price alone, so an exit resting at more than its capped
+     * line is kept, and a book that was over the position stays over it.
+     * When the resting exits plus `pending` (the exits about to be placed)
+     * sum to more than the position, cancel the most oversized resting exits
+     * and place their capped lines. A book within the position is not
+     * touched. A cancel that finds the order FILLED places nothing in its
+     * place (`placeOrdersHoldingDealLock`, spec 048 §3.2).
+     */
+    protected override async trimRestingExitsOverPosition(
+      dealId: string,
+      pending: Grid[],
+    ) {
+      // Never let the trim abort the restart or start pass around it.
+      try {
+        const d = this.getDeal(dealId)
+        if (
+          !d ||
+          this.coinm ||
+          this.dealBookRebuildInFlight(dealId) ||
+          !(
+            this.comboExitsHeldInBase() ||
+            (d.deal.fundsScale ?? []).length ||
+            d.deal.comboFundsRebuild
+          )
+        ) {
+          return
+        }
+        const step = await this.comboExitLotStep(d.deal.symbol.symbol)
+        if (!step) {
+          return
+        }
+        const position = comboPositionBase({
+          isLong: this.isLong,
+          initialBalances: d.deal.initialBalances,
+          currentBalances: d.deal.currentBalances,
+        })
+        const minigrids = this.getMinigridByDealId({ dealId }).filter(
+          (m) => m.schema.status !== ComboMinigridStatusEnum.closed,
+        )
+        await this.capComboExitLines(dealId, minigrids, position)
+        const exit = this.isLong ? OrderSideEnum.sell : OrderSideEnum.buy
+        const pendingExits = pending.filter(
+          (g) => g.type === TypeOrderEnum.dealGrid && g.side === exit,
+        )
+        const resting = this.getOrdersByStatusAndDealId({
+          status: ['NEW', 'PARTIALLY_FILLED'],
+          dealId,
+        }).filter(
+          (o) =>
+            o.dealId === dealId &&
+            o.typeOrder === TypeOrderEnum.dealGrid &&
+            o.side === exit,
+        )
+        const plan = planRestingExitTrim({
+          resting: resting.map((o) => ({
+            id: o.clientOrderId,
+            minigridId: o.minigridId,
+            // The price the reconcile pairs on (`mapOrderToGrid`).
+            price: +o.price,
+            remaining: +o.origQty - (+o.executedQty || 0),
+            cancellable: o.status === 'NEW',
+          })),
+          lines: minigrids
+            .flatMap((m) => this.comboExitLines(m))
+            .filter((g) => !g.hide && !pendingExits.includes(g)),
+          pendingQty: pendingExits.reduce((a, g) => a + g.qty, 0),
+          position,
+          tolerance: step * 1e-6,
+        })
+        if (!plan.cancel.length) {
+          return
+        }
+        const byId = new Map(resting.map((o) => [o.clientOrderId, o]))
+        const cancel = plan.cancel.map((c) =>
+          this.mapOrderToGrid(byId.get(c.id)!, false),
+        )
+        const replace = plan.cancel
+          .filter((c) => c.line && c.line.qty > 0)
+          .map((c) => ({
+            ...c.line!,
+            // The cancelled order's id is spent; a venue refuses it again.
+            newClientOrderId: this.getOrderId('CMB-GR'),
+          }))
+        this.handleLog(
+          `Deal ${dealId}: resting exits ${plan.before} over the position ${position}, re-sizing ${cancel
+            .map((g) => `${g.qty} @ ${g.price}`)
+            .join(', ')} to ${plan.after}`,
+        )
+        await this.placeOrders(this.botId, d.deal.symbol.symbol, dealId, {
+          new: replace,
+          cancel,
+        })
+      } catch (e) {
+        this.handleWarn(
+          `Deal ${dealId}: resting exits not held to the position: ${(e as Error)?.message ?? e}`,
         )
       }
     }
@@ -7022,6 +7618,54 @@ function createComboBotHelper<
       return result
     }
 
+    /**
+     * Spec 252. A level the Redis snapshot holds at a size its own budget
+     * rules out (the old precision-update defect wrote the price into `qty`)
+     * is re-sized from the deal's settings before anything places it: the
+     * stored price is kept, so the level still pairs with what rests on the
+     * venue. A level the settings no longer produce is dropped. The user is
+     * told once — the repaired ladder is what the next snapshot stores.
+     */
+    protected override async repairRestoredLadder(
+      d: FullDeal<CleanComboDealsSchema>,
+      initialOrders: Grid[],
+    ): Promise<Grid[]> {
+      const settings = await this.getAggregatedSettings(d.deal)
+      const factor = levelBudgetFactor(settings.gridLevel)
+      const bad = initialOrders.filter((g) =>
+        isOutOfLevelBudget(g, this.coinm, factor),
+      )
+      if (!bad.length) {
+        return initialOrders
+      }
+      const fresh = await this.createInitialDealOrders(
+        d.deal.symbol.symbol,
+        d.deal.initialPrice,
+        `${d.deal._id}`,
+        d.deal as ExcludeDoc<ComboDealsSchema>,
+      )
+      const repaired = initialOrders.flatMap((g) => {
+        if (!bad.includes(g)) {
+          return [g]
+        }
+        const level = fresh.find(
+          (f) =>
+            f.type === TypeOrderEnum.dealRegular &&
+            f.side === g.side &&
+            f.dcaLevel === g.dcaLevel,
+        )
+        return level
+          ? [{ ...g, qty: level.qty, minigridBudget: level.minigridBudget }]
+          : []
+      })
+      const message = `Deal ${d.deal._id}: ${bad.length} safety order(s) restored after a restart had an invalid size (${bad
+        .map((g) => `${g.qty} @ ${g.price}`)
+        .join(', ')}). They were recalculated from the deal settings before being placed.`
+      this.handleWarn(message)
+      await this.postUserNotice(message, d.deal.symbol.symbol)
+      return repaired
+    }
+
     override async afterUpdateExchangeInfo(pairs: Set<string>): Promise<void> {
       const oldPrecisions = new Map([...this.precisions.entries()])
       await super.afterUpdateExchangeInfo(pairs)
@@ -8177,7 +8821,8 @@ function createComboBotHelper<
           skip,
           dynamic,
           trigger,
-        ))
+        )) ||
+        (await this.refuseNewDealAgainstOpposingPosition(symbol, trigger))
       ) {
         this.endMethod(_id)
         if (cbIfNotOpened) {
@@ -9054,6 +9699,31 @@ function createComboBotHelper<
       })
         .filter((o) => o.status === 'FILLED' || +o.executedQty > 0)
         .sort((a, b) => +b.updateTime - +a.updateTime)[0]
+      // Spec 048 §3.5: a reload rebuilds the minigrid lines from the database,
+      // so a trim the last fill or funds change made in memory is gone. Hold
+      // the exit lines to the position before placing, as the settings-update
+      // restart does. A failed cap must not stop the book being restored.
+      if (
+        this.comboExitsHeldInBase() ||
+        (deal.deal.fundsScale ?? []).length ||
+        deal.deal.comboFundsRebuild
+      ) {
+        try {
+          await this.capComboExitLines(
+            deal.deal._id,
+            minigrids,
+            comboPositionBase({
+              isLong: this.isLong,
+              initialBalances: deal.deal.initialBalances,
+              currentBalances: deal.deal.currentBalances,
+            }),
+          )
+        } catch (e) {
+          this.handleWarn(
+            `Deal ${deal.deal._id}: exit lines not held to the position: ${(e as Error)?.message ?? e}`,
+          )
+        }
+      }
       const diff = await this.findDiffCombo(
         [
           ...deal.currentOrders.filter((g) => g.type !== TypeOrderEnum.dealTP),
@@ -9104,7 +9774,28 @@ function createComboBotHelper<
             .join(', ')}: they would rest more orders than the ladder holds`,
         )
       }
-      return { ...diff, new: place }
+      // Spec 252: never send a safety order at a size its own level budget
+      // rules out. The venue refuses it anyway (or, without a per-order cap,
+      // fills it), and every reload would send it again.
+      const factor = levelBudgetFactor(
+        (await this.getAggregatedSettings(deal.deal)).gridLevel,
+      )
+      const oversized = place.filter((g) =>
+        isOutOfLevelBudget(g, this.coinm, factor),
+      )
+      if (oversized.length) {
+        const message = `Deal ${deal.deal._id}: refused ${oversized.length} safety order(s) whose size does not match their level budget (${oversized
+          .map((g) => `${g.qty} @ ${g.price}`)
+          .join(', ')}). Restart the bot to recalculate them.`
+        this.handleWarn(message)
+        await this.postUserNotice(message, deal.deal.symbol.symbol)
+      }
+      return {
+        ...diff,
+        new: oversized.length
+          ? place.filter((g) => !oversized.includes(g))
+          : place,
+      }
     }
 
     /** Combo's stats payload (spec 230: shared by the load seed). */
@@ -9435,6 +10126,10 @@ function createComboBotHelper<
       await this.resumeComboFundsChanges()
       // Spec `182`: before the order checks, which only see what was loaded.
       await this.resumeCloseSweeps()
+      // Spec `308`, as in the DCA restore.
+      void this.retireFinishedDealUnplacedOrders().catch((e) =>
+        this.handleWarn(`Finished-deal unconfirmed order sweep failed: ${e}`),
+      )
       if (serviceRestart) {
         await this.cancelClosedMinigridOrders()
         await this.checkOrders(this.botId)
@@ -9466,7 +10161,7 @@ function createComboBotHelper<
           defaultStatuses: true,
         }).filter((o) => `${o.orderId ?? ''}` === '-1')) {
           const venue = await this.getOrderForReconcile(o)
-          if (isDefinitiveOrderNotFound(venue)) {
+          if (isDefinitiveOrderNotFound(venue, this.data?.exchange)) {
             await this.retireUnsentOrder(o, `${venue?.reason}`)
           }
         }
@@ -9610,6 +10305,13 @@ function createComboBotHelper<
                       (+o.origPrice === g.price || +o.price === g.price),
                   ),
               )
+              // The one exception to "a start never pulls a resting order": an
+              // exit book over the position. Spec 048 §3.6. A fill found at
+              // start rebuilds the deal's lines itself, so not then. The
+              // explicit Restart swept the book first: nothing rests to trim.
+              if (!filledAtStart.length) {
+                await this.trimRestingExitsOverPosition(dealId, missing)
+              }
               await this.placeOrders(
                 this.botId,
                 d.deal.symbol.symbol,

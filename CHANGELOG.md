@@ -1,5 +1,670 @@
 # Changelog
 
+## [1.136.31] - 2026-11-28
+
+### Fixed
+
+- A DCA or Combo deal whose safety orders were re-sized after a restart now saves the corrected orders right away, so later restarts load them as they are and the user is told only once.
+
+## [1.136.30] - 2026-11-28
+
+### Fixed
+
+- A futures grid close refused because the position was already closed no longer puts the bot into error: the close ends, the position is reset and the bot stops. A grid bot now runs a single close chase at a time.
+
+## [1.136.29] - 2026-11-28
+
+### Fixed
+
+- Combo grid levels below the exchange minimum are raised within the deal's free funds or not sent, with a warning
+
+## [1.136.28] - 2026-11-28
+
+### Fixed
+
+- Combo: a bot start or service restart now re-sizes resting grid exits that together exceed the deal's position, instead of keeping them as they were
+
+## [1.136.27] - 2026-11-28
+
+### Fixed
+
+- DCA close now books the executed part of a safety order the bot cancelled at close when the cancel answer still read CANCELED, so the deal no longer closes with a negative base balance and understated profit
+
+## [1.136.26] - 2026-11-28
+
+### Fixed
+
+- Combo bot: grid levels the exchange cancels seconds after they were placed again are kept and placed back, instead of being treated as refused and dropped from the minigrid's holdings with no sell left for those coins
+
+## [1.136.25] - 2026-11-28
+
+### Fixed
+
+- A spot SHORT deal's take-profit no longer buys back more coins than the deal sold to reach the exchange minimum, which spent quote balance the deal never raised. When no buy-back the deal's own proceeds can pay for clears the minimum, the close is refused and reported instead.
+- A spot SHORT MARKET entry is now checked against the market price, not the slippage-padded request price, when deciding whether its take-profit will clear the exchange minimum, so the entry is sized up when it would not.
+
+## [1.136.24] - 2026-11-28
+
+### Fixed
+
+- An order the exchange never confirmed no longer stays open forever once its deal has closed: the bot now asks the exchange about it once when it loads, marks it canceled if the exchange never had it, and records it if it did, without placing anything again
+
+## [1.136.23] - 2026-11-28
+
+### Fixed
+
+- A deal whose base order the exchange cancelled unfilled is now cancelled while the bot shows an error, instead of waiting in start
+
+## [1.136.22] - 2026-11-28
+
+### Fixed
+
+- Bots now tell the venue when an order that was never acknowledged was attempted, so venues with a time-windowed order history can answer definitively that it does not exist
+
+## [1.136.21] - 2026-11-28
+
+### Fixed
+
+- Combo bot: restarting or reloading a bot no longer puts back exit orders that together add up to more than the deal's position
+
+## [1.136.20] - 2026-11-28
+
+### Fixed
+
+- When a client order id is in neither active orders nor histo
+
+## [1.136.19] - 2026-11-28
+
+### Fixed
+
+- A safety order that never reached the exchange and had been set aside as unreadable is now retired and placed again once the exchange confirms it does not exist. Before, the deal kept counting it as resting on the exchange.
+
+## [1.136.18] - 2026-11-28
+
+### Fixed
+
+- A long spot DCA deal whose take profit the bot stopped re-sending is now checked against the account's balance of its coin. When the account holds less than the deal, the deal is held, and its take profit is placed again automatically as soon as the account holds the deal's amount. Before, it stayed without a take profit until the next worker restart.
+- On a spot hedge bot, that hold message now names the hedge's own short side as a place the coins can have gone, and says how many coins the deal is short.
+
+## [1.136.17] - 2026-11-28
+
+### Fixed
+
+- A spot hedge DCA bot's short side no longer sells, across several sells placed together (a deal's base and safety orders), the coins its long side holds for its take profit: each sell is checked against what is left after the sells already accepted
+
+## [1.136.16] - 2026-11-28
+
+### Fixed
+
+- Starting or saving a spot DCA or combo bot now warns, per pair, when another bot on the same exchange account trades that pair in the opposite direction: both bots draw on one wallet balance, so either may be unable to close a deal in full. The bot still starts and trades as before.
+
+## [1.136.15] - 2026-11-28
+
+### Fixed
+
+- Futures grid bots now estimate the fee of a position close that took liquidity (a market close, or a limit close that filled on arrival) at the taker rate when the exchange reports no fee, instead of the maker rate, so profit is no longer overstated on those closes
+
+## [1.136.14] - 2026-11-28
+
+### Fixed
+
+- A late fill fee is no longer lost when the bot's order stream closes in the same moment as the fill; every late fee that cannot be saved is now logged with its reason
+
+## [1.136.13] - 2026-11-28
+
+### Fixed
+
+- OKX USDT perpetuals with a contract value of 1 and a fractional lot size now show their full size in open positions, and Close position closes the whole position instead of a fraction of it
+
+## [1.136.12] - 2026-11-28
+
+### Fixed
+
+- Open positions on OKX USDT perpetuals whose contract is not one coin now show their real size, and "Close position" sends exactly that position's contract count
+
+## [1.136.11] - 2026-11-28
+
+### Fixed
+
+- Deleting a DCA or combo bot is now refused while any of its deals is still open or starting, even when no worker has the bot loaded, and the scheduled purge of deleted bots skips a bot whose deals are still open and removes exactly the bots it read instead of re-running its filter
+
+## [1.136.10] - 2026-11-27
+
+### Fixed
+
+- A long spot deal whose take profit was refused because the account holds less of the coin than the deal still has to sell is now booked closed from the account's outside fills, or paused with one warning, instead of being refused forever
+
+## [1.136.9] - 2026-11-27
+
+### Fixed
+
+- Spot deals are put on hold when the exchange changes a token's ratio (the price and the base balance both jumped by a like factor that no trade explains): take profit, safety orders and automatic closes pause until the deals are converted to the new units, and a manual close still runs
+
+## [1.136.8] - 2026-11-27
+
+### Fixed
+
+- A DCA take profit is no longer replaced while the exchange has not confirmed the old one was cancelled; the bot checks again with a back-off and replaces it once the old order is gone
+
+## [1.136.7] - 2026-11-27
+
+### Fixed
+
+- DCA safety orders are no longer moved to the market price and re-sent every cycle when the price has gone far past the deal's deepest safety level; they wait for the price to come back and the bot shows one warning instead of an error
+- A safety order moved to the market price and refused as below the exchange's minimum order value now waits for the price with one warning instead of putting the bot in error each cycle
+
+## [1.136.6] - 2026-11-27
+
+### Fixed
+
+- A take profit that waits for the price to come back within the exchange's band is no longer reported as a bot error, and every waiting deal now gets its own notice.
+
+## [1.136.5] - 2026-11-27
+
+### Fixed
+
+- A DCA deal kept open after its take profit sold only part of the position, because the sale of the rest was refused, is no longer closed by a bot restart
+- When a deal does close with coins left unsold, its profit no longer counts those coins as sold at the take-profit price
+
+## [1.136.4] - 2026-11-27
+
+### Fixed
+
+- Creating or editing a DCA, Combo, Hedge DCA or Hedge Combo bot refuses a stop-loss or take-profit percentage that is not a number while that stop or target is on; values bound to a global variable and hedge legs whose stop or target the hedge owns are not checked
+
+## [1.136.3] - 2026-11-27
+
+### Fixed
+
+- Binance Futures: a grid level or safety order held back by a Quantitative Rules cooldown, and not retried, is no longer left behind as an open order the exchange never received; the level is placed again after the cooldown
+
+## [1.136.2] - 2026-11-27
+
+### Fixed
+
+- A stop loss whose level cannot be worked out (0 or not a number) is skipped and reported once instead of being checked against the price, which closed short deals at market on the next tick
+- Deal edits refuse a stop-loss or take-profit percentage that is not a number while that stop or target is on, on every route (dashboard, API v1, API v2), for DCA and combo deals
+
+## [1.136.1] - 2026-11-27
+
+### Fixed
+
+- A closed DCA deal's commission and profit now include the fee of an order that filled part-way before it was cancelled, the same fee its fee ledger already recorded
+
+## [1.136.0] - 2026-11-27
+
+### Added
+
+- Exchange connections expose the Hyperliquid API wallet and its expiry (hlAgent) over GraphQL
+
+### Fixed
+
+- Saving new exchange credentials clears the auth-failure cooldown, so bots use the new key straight away
+
+## [1.135.6] - 2026-11-27
+
+### Fixed
+
+- A Binance USDⓈ-M or COIN-M deal whose position was closed outside the bot (by hand on the exchange, or by the venue) is now priced from the venue's closing fills instead of being booked with an unknown profit: the account-fills read now names the deal's symbol, which Binance requires
+
+## [1.135.5] - 2026-11-26
+
+### Fixed
+
+- An order the venue filled on placement now keeps the fee reported on the user stream moments later, so deal fees and profit use the real fee instead of an estimate
+
+## [1.135.4] - 2026-11-26
+
+### Fixed
+
+- A futures DCA bot opening several deals at once now checks each new deal against the margin the earlier deals of the same burst already need, so deals the account can no longer fund get the usual "not enough balance" warning instead of being sent to the exchange and refused
+
+## [1.135.3] - 2026-11-26
+
+### Fixed
+
+- DCA deals: the average buy/sell price shown in deal lists and safety-order alerts now includes funds added to the deal; deals showing an outdated average are corrected when their bot restarts
+
+## [1.135.2] - 2026-11-26
+
+### Fixed
+
+- Futures grids with a neutral strategy and no value-changed take profit or stop loss now value their open position against the entry of the fills not yet matched into a grid round trip, the same entry their close books at, instead of the average of every fill. Realized plus unrealized profit now adds up to what the bot's own fills produced. The figures can differ from the exchange's, which values the position at its average entry. Closing profit is unchanged.
+
+## [1.135.1] - 2026-11-26
+
+### Fixed
+
+- On one-way futures accounts, a DCA or combo safety order that would only reduce another bot's opposite position on the same symbol is held and retried instead of sent, and a new deal or safety order is also held while the exchange position cannot be read and an opposite-direction bot trades that symbol
+
+## [1.135.0] - 2026-11-26
+
+### Added
+
+- Add funds on DCA deals can be placed as a chasing limit or a split order, with the same settings as closing a deal
+
+### Fixed
+
+- A split base order slice cancelled to re-price could be placed again after a bot reload, and a slice part-filled at the re-price was taken as complete
+
+## [1.134.14] - 2026-11-26
+
+### Fixed
+
+- A partial liquidation booked after the deal bought again is realised at the deal's average when it happened, not at the average after those buys
+
+## [1.134.13] - 2026-11-26
+
+### Fixed
+
+- A deal limit that does not read as a number no longer lifts the limit: no new deal opens and the bot reports the setting.
+- Bot create via the v2 API now refuses numeric text that is only partly a number (such as "3,5" or "3abc"), matching how the bot reads it.
+
+### Security
+
+- API keys restricted to one bot or to one trading context can no longer create, change or delete global variables, which every bot of the account can read.
+
+## [1.134.12] - 2026-11-26
+
+### Added
+
+- A running grid bot can take an out-of-band, idempotent correction to its realized profit (with the fill it never booked), so a data repair is not overwritten by the next booking
+
+## [1.134.11] - 2026-11-26
+
+### Fixed
+
+- On one-way futures accounts, a DCA or combo bot no longer opens a deal against the opposite direction the account already holds on that symbol, and a take-profit refused because the net position is on the other side is reported as an error instead of being booked as a profitable close
+
+## [1.134.10] - 2026-11-26
+
+### Fixed
+
+- Safety orders and take profits Binance refuses for sitting outside its price band (`PERCENT_PRICE_BY_SIDE`) are now held and placed once the price comes within range, with one notice to the user, instead of being re-sent on every bot reload; a deal's take profit held this way is reported as missing from the exchange, and a missing take profit's re-sends stay given up across restarts
+
+## [1.134.9] - 2026-11-26
+
+### Fixed
+
+- A deal closed outside the bot with its profit unknown no longer books its fees and funding as profit, and its close event says the profit is unknown
+
+## [1.134.8] - 2026-11-26
+
+### Fixed
+
+- Kraken Futures: a partial liquidation is now booked on the DCA and Combo deals that held the position (newest deal first): the liquidated quantity leaves the deal, the loss is realised at the liquidation price, take profit and grid exits are re-sized to what is left, and the user is told. A periodic check of the account's fills books a liquidation the realtime feed missed.
+
+## [1.134.7] - 2026-11-26
+
+### Fixed
+
+- A futures deal whose position was closed on the exchange outside the bot (liquidation, hand close, another tool) is booked at the price and fees of the exchange's own closing fills, marked closed outside the bot, and the user is told; where the exchange does not report those fills the deal is flagged profit unknown instead of showing a near-zero result. A take profit refused for a position that has been gone for an hour now closes the deal instead of leaving it open, and the fills-priced close no longer leaves the deal open.
+
+## [1.134.6] - 2026-11-26
+
+### Fixed
+
+- Futures grid bots now take the closing order's trading fee out of profit when the position is closed or liquidated, instead of scaling the close PnL by the fee rate
+
+## [1.134.5] - 2026-11-26
+
+### Fixed
+
+- Futures grid bots' quote profit now subtracts the trading fee of buy fills as well as sell fills
+
+## [1.134.4] - 2026-11-26
+
+### Fixed
+
+- A stop loss with no saved close condition on a deal already past its level is no longer closed at market when the bot restarts from its saved snapshot; the hold is decided on the stored bot and deal, not the in-memory copy
+
+## [1.134.3] - 2026-11-26
+
+### Fixed
+
+- Futures grid take profit and stop loss ("stop and sell") no longer stop working when the close order fills only partly; the filled part is booked into the position and profit, and the rest of the position is closed, also after a restart
+
+## [1.134.2] - 2026-11-25
+
+### Fixed
+
+- Futures grid close by limit or market no longer stops working when a close order fills only partly; the filled part is booked into the position and profit, and the rest of the position is closed
+
+## [1.134.1] - 2026-11-25
+
+### Fixed
+
+- A bot or deal with take profit or stop loss on but no saved close condition now places its take profit and arms its stop loss, as the dashboard shows (a stop loss already passed when it is first armed waits for the price to return to the safe side, and that arming survives a restart); new bots are saved with the condition
+
+## [1.134.0] - 2026-11-25
+
+### Fixed
+
+- Orders an exchange refuses for sitting too far from the price are held without being sent again once the exchange's price band is known (it is kept across restarts), and each deal publishes them as heldOrders so the chart can show where they will rest.
+
+## [1.133.19] - 2026-11-25
+
+### Fixed
+
+- A Kraken Futures order the venue no longer describes is checked against the account's fill history before it is written off, so an order that filled while the order stream was down is booked as filled instead of cancelled with nothing executed
+
+## [1.133.18] - 2026-11-25
+
+### Fixed
+
+- A DCA or Combo safety order the exchange refuses for insufficient balance is placed again as a limit at its level's price, backing off from 5 to 60 minutes; after 24 hours of refusals the level is listed under the deal's skipped DCA levels and the user is told why. Previously the level stayed missing until the bot was restarted.
+
+## [1.133.17] - 2026-11-25
+
+### Fixed
+
+- A venue lockout relayed by the exchange balancer is no longer reported as "Not enough balance" or routed into the insufficient-funds backoff; it is handled as a lockout.
+
+## [1.133.16] - 2026-11-25
+
+### Fixed
+
+- Futures deals closed by an exchange liquidation, or closed on the exchange outside the bot, are now booked closed at the price of the exchange's own closing fills instead of being left open or closed at zero; a liquidation the exchange runs in chunks closes the deal only once the position is gone
+
+## [1.133.15] - 2026-11-25
+
+### Fixed
+
+- Futures take-profits refused as reduce-only now check the venue position on every exchange, not only where the refusal had the default error label
+
+## [1.133.14] - 2026-11-25
+
+### Changed
+
+- The reconcile warning for an order that could not be read now includes the exchange's reason
+
+## [1.133.13] - 2026-11-25
+
+### Fixed
+
+- A combo close waits for the deal's own grid exits left unsettled by the close sweep (or takes their executed base off the close), so it no longer sells base an exit already sold
+
+## [1.133.12] - 2026-11-25
+
+### Fixed
+
+- A terminal deal importing a position whose size and price give no tradable quantity is refused with a message instead of opening an empty deal that can never be saved; such deals already stored are cancelled on their next restart, and a futures deal's average now ignores entry rows that filled nothing
+
+## [1.133.11] - 2026-11-25
+
+### Fixed
+
+- A spot long deal whose closing sell the exchange refused for insufficient balance no longer closes as an ordinary profit: if the coins are still on the account but held by other open orders, the deal stays open and keeps closing the rest by limit; otherwise it closes, records the unsold amount and tells the user.
+
+## [1.133.10] - 2026-11-25
+
+### Fixed
+
+- Futures combo deals whose exchange position is smaller than the deal records now tell the user once, with both quantities, and stop re-sending the closing grid orders the exchange keeps refusing until the deal's position changes
+
+## [1.133.9] - 2026-11-25
+
+### Fixed
+
+- "Not enough balance" bot messages now include the exchange's own refusal text, so it is clear the exchange refused the order and why.
+
+## [1.133.8] - 2026-11-25
+
+### Fixed
+
+- Spot hedge DCA bots: the short side's check that keeps the long side's coins for its take profit now runs for every account, not only those outside base funding
+
+## [1.133.7] - 2026-11-25
+
+### Fixed
+
+- A futures DCA or combo bot's funding total no longer counts a settlement again when a deal is restored from an older snapshot after a restart; the restored deal adopts its stored funding and the settlement cursor is now saved to the snapshot
+
+## [1.133.6] - 2026-11-25
+
+### Fixed
+
+- A spot deal that had sold part of its coins now sells every coin it still holds when it closes, instead of deducting fees the exchange charged in the quote currency and leaving the rest in the account counted as profit
+
+## [1.133.5] - 2026-11-23
+
+### Fixed
+
+- A combo minigrid that closes during a fast move cancels every grid order it still has on the exchange
+
+## [1.133.4] - 2026-11-23
+
+### Fixed
+
+- Orders an exchange refuses for sitting too far from the current price are placed automatically once the price comes within range
+
+## [1.133.3] - 2026-11-23
+
+### Security
+
+- Upgraded mongoose to 9.11.4 for upstream query-sanitization and prototype-property hardening fixes
+
+## [1.133.2] - 2026-11-22
+
+### Fixed
+
+- Spot hedge DCA bots: the short side no longer sells the coins the long side holds for its take profit; a short order those coins would be needed for is refused as not enough balance
+
+## [1.133.1] - 2026-11-22
+
+### Fixed
+
+- Open orders and open positions lists report an exchange account that could not be read instead of listing it as having nothing open
+
+## [1.133.0] - 2026-11-22
+
+### Added
+
+- Bot events query accepts a list of event types and returns events of any of them
+- Public API: POST /api/v2/deals/dca/merge merges open DCA deals into one, with the Merge Deals dialog's take profit, stop loss and DCA options; requests are checked up front and the merge runs asynchronously
+
+## [1.132.12] - 2026-11-22
+
+### Fixed
+
+- Combo: an add / reduce funds fill is booked after the per-deal processing lock is released, so a fill handler that re-enters processing through its cancel loop can no longer stop the deal; the per-deal lock is exported for subclasses that override a locked method
+
+## [1.132.11] - 2026-11-22
+
+### Fixed
+
+- Combo: when several safety orders fill at the same moment, a shallower fill booked after a deeper one no longer moves the deal's filled level back down and re-places the levels that already filled
+
+## [1.132.10] - 2026-11-21
+
+### Fixed
+
+- 1.132.9
+
+## [1.132.9] - 2026-11-21
+
+### Fixed
+
+- The hourly clean-up of stuck DCA deals reads only deals still waiting to start instead of scanning every deal
+- A DCA deal restored after a restart with safety orders whose quantity equals their price now recalculates those orders from the deal settings and tells the user, instead of sending them again
+
+## [1.132.8] - 2026-11-21
+
+### Fixed
+
+- A Binance DCA or Combo safety order or Combo grid order the price already ran through, refused by Binance's percent-price filter, is now re-sent once at the market price like on other exchanges, and shows an error if it still cannot be placed
+
+## [1.132.7] - 2026-11-21
+
+### Added
+
+- A running combo bot can take an out-of-band correction to its realized-profit total, the same way a DCA bot does
+
+## [1.132.6] - 2026-11-21
+
+### Fixed
+
+- A bot restored from its cached snapshot now also corrects a wrong deal counter stored in the database
+
+## [1.132.5] - 2026-11-21
+
+### Fixed
+
+- A deal's take profit the price has already passed, refused by the exchange's price band, is now re-sent at the market price instead of the same price, and the bot reports an error if the exchange refuses that too
+
+## [1.132.4] - 2026-11-21
+
+### Fixed
+
+- A DCA or Combo deal's safety orders no longer take their price as their quantity after the exchange lowers a pair's quantity precision; a Combo deal restored with such orders recalculates them, tells the user, and never sends a safety order far outside its level budget
+
+## [1.132.3] - 2026-11-21
+
+### Fixed
+
+- An order lookup during a deal close no longer downgrades an order the user stream already reported filled, so a grid exit filling at the moment of close is counted in the deal's balances and profit
+
+## [1.132.2] - 2026-11-21
+
+### Fixed
+
+- Restoring a canceled deal whose entry order never filled is refused with a message instead of reopening an empty deal
+
+## [1.132.1] - 2026-11-21
+
+### Fixed
+
+- A limit sell of a closed deal's leftover coins that the exchange cancels is now placed again (up to 3 times), and any part it sold is booked to the deal
+
+## [1.132.0] - 2026-11-21
+
+### Added
+
+- Deal settings record `changedKeys`, the settings a deal edit left different from the bot's, compared by value; `changed` now reflects them instead of a by-reference comparison
+
+## [1.131.1] - 2026-11-21
+
+### Fixed
+
+- A terminal trade whose order is below the exchange minimum now stops instead of staying open with no deal and its bot credits locked
+
+## [1.131.0] - 2026-11-21
+
+### Added
+
+- Closing a deal by hand can now be done at market, with a limit (at the current price or a chosen price), with a chasing limit or as a split order, each with its own timeout; `closeDCADeal` / `closeComboDeal` take `execution` and `limitPrice`
+
+## [1.130.1] - 2026-11-21
+
+### Fixed
+
+- A terminal trade whose order is below the exchange minimum now stops instead of staying open with no deal and its bot credits locked
+
+## [1.130.0] - 2026-11-21
+
+### Changed
+
+- Profit statistics in a non-USD reporting currency show profit made in that currency (e.g. EUR pairs while reporting in EUR) at face value, and convert other profit at the rate of the day it was made instead of today's rate
+
+### Fixed
+
+- The closed-market notice is listed as a market-closed message instead of a refused user action
+
+## [1.129.7] - 2026-11-21
+
+### Fixed
+
+- A DCA or Combo safety order the price already passed, refused by an exchange price band, is now sent at the market price
+- Orders refused because the exchange market for the pair is closed are placed again automatically when trading reopens, with a notice to the user
+
+## [1.129.6] - 2026-11-20
+
+### Changed
+
+- Grid levels and Combo grid levels the exchange cancels after they rested are placed back through the same shared path as safety orders
+
+## [1.129.5] - 2026-11-20
+
+### Fixed
+
+- A DCA or Combo safety order the exchange cancels after it rested is placed back, instead of leaving the deal with no DCA order on the book
+
+## [1.129.4] - 2026-11-18
+
+### Fixed
+
+- Futures grid stop-and-sell: a close order that comes back unplaced while the position is open is retried instead of stopping the bot with the position open
+
+## [1.129.3] - 2026-11-18
+
+### Fixed
+
+- A stop-loss split no longer rests limit slices at the stop price: slices chase the market, time out to market, and a breached floor executes the rest
+
+## [1.129.2] - 2026-11-16
+
+### Fixed
+
+- Combo bots whose grid orders cannot be placed stay in error until the order is placed or the deal closes, and stale grid orders are re-sent at the market price
+
+## [1.129.1] - 2026-11-16
+
+### Fixed
+
+- Combo grid orders the market has already passed are re-sent at the price the exchange accepts instead of being refused at a stale price on every retry, and an order the exchange still refuses on price now puts the bot in error
+
+## [1.129.0] - 2026-11-16
+
+### Added
+
+- On-Balance Volume, Chaikin Money Flow and Choppiness Index bot conditions (OBV against its own moving average; CMF and CHOP against a bounded level), KAMA, ALMA and LSMA moving-average types, OBV and CMF as divergence oscillators, and the matching public API v2 fields and validation
+
+## [1.128.1] - 2026-11-16
+
+### Fixed
+
+- A bot with several Session conditions (e.g. one per DCA level) now tracks each of them; only the first was tracked before
+
+## [1.128.0] - 2026-11-16
+
+### Added
+
+- DCA by indicators: a DCA level can hold several indicator conditions in AND/OR groups, like deal start; levels are counted per level, not per indicator
+
+## [1.127.3] - 2026-11-15
+
+### Fixed
+
+- DCA deal whose first order the exchange definitively refuses (balance, agreement, permissions) is now cancelled immediately instead of staying open with nothing bought until the hourly stuck-deal cleanup
+
+## [1.127.2] - 2026-11-15
+
+### Changed
+
+- A chasing limit order now waits at the best bid (buy) or best ask (sell) instead of crossing at the last trade price
+
+## [1.127.1] - 2026-11-15
+
+### Fixed
+
+- A limit order that fills the moment it is placed is now stored as a limit order, still priced at its real fill and charged as taker in fee estimates
+
+## [1.127.0] - 2026-11-15
+
+### Added
+
+- Order execution setting for the base order, DCA orders, take profit and stop loss: Market, Limit, Chasing limit and Split order
+
+### Fixed
+
+- Close by limit at a signal now re-prices and reaches market on its own timer instead of after about 10 seconds
+
+## [1.126.19] - 2026-11-15
+
+### Fixed
+
+- Paper trading: an order a bot restart cut off before it reached the paper exchange is now retired and its grid level placed again, instead of the bot waiting on it indefinitely
+
 ## [1.126.18] - 2026-11-13
 
 ### Fixed

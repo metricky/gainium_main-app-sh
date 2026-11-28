@@ -119,6 +119,28 @@ export const orderBelowExchangeMin = 'orderBelowExchangeMin'
 export const newDealNearDelivery = 'newDealNearDelivery'
 
 /**
+ * Spec 262: an automatic new deal refused because this one-way futures
+ * account already holds the opposite direction on the pair. Standing until
+ * that position or deal closes. Keyed by PAIR.
+ */
+export const newDealAgainstOpposingPosition = 'newDealAgainstOpposingPosition'
+
+/**
+ * Spec 285: a safety order held because this one-way futures account holds
+ * (or may hold) the opposite direction on the pair. Standing until that
+ * position or deal closes. Keyed by PAIR.
+ */
+export const safetyOrderAgainstOpposingPosition =
+  'safetyOrderAgainstOpposingPosition'
+
+/**
+ * Spec 296: a pair's deals held because the venue looks to have changed the
+ * token's ratio (price and balance jumped together). Standing until the deals
+ * are rescaled. Keyed by PAIR.
+ */
+export const tokenRatioChangeHold = 'tokenRatioChangeHold'
+
+/**
  * A deal's resting take-profit no longer covers the position it tracks
  * (issue #696, spec `013.tp-coverage-drift-after-partial-tp`).
  *
@@ -172,3 +194,11 @@ export const positionEntriesReached = 'positionEntriesReached'
  * per-cycle repeats are gone.
  */
 export const STANDING_CONDITION_REARM_MS = 24 * 60 * 60 * 1000
+
+/**
+ * A combo deal's minigrid lines are below the venue's current per-order minimum
+ * and the deal cannot pay to raise them, so they are not sent (spec `312`).
+ * Standing until the lines are resized, the deal gets funds, or the venue's
+ * minimum falls. Keyed by PAIR like {@link baseGridBelowMinimumBudget}.
+ */
+export const gridLevelBelowExchangeMin = 'gridLevelBelowExchangeMin'

@@ -1,4 +1,5 @@
 import { isMainThread, parentPort, threadId } from 'worker_threads'
+import { profitByHourInc, type FiatProfitPart } from '../utils/fiatProfit'
 import { v4 } from 'uuid'
 import type DB from '../db'
 import type {
@@ -29,6 +30,7 @@ import type {
   BaseReturn,
   PriceMessage,
   BybitHost,
+  AccountFill,
 } from '../../types'
 import {
   PositionSide,
@@ -58,6 +60,7 @@ import {
   accrueStreamFee,
   feeAfterAnswerFills,
   hasObservedFee,
+  lateFillFeeFields,
   observedFeeOf,
   streamFeeFields,
 } from './orderFee'
@@ -84,7 +87,7 @@ import ExchangeChooser from '../exchange/exchangeChooser'
 import { withExchangeCaller } from '../exchange/requestContext'
 import Exchange from '../exchange'
 import { MathHelper } from '../utils/math'
-import { placedOrderType } from './placedOrderType'
+import { placedOrderRecord, tradedAsTaker } from './placedOrderType'
 import utils, { isPaper } from '../utils'
 import { resolveConnection } from '../utils/credentials'
 import {
@@ -106,8 +109,42 @@ import {
   futuresPosition,
   getErrorSubType,
   indicatorsError,
+  marketClosed,
+  orderPrice,
+  orderWaitingForPrice,
+  positionLeftOpen,
+  unplaceableGridOrderSubType,
   webhookSignalIgnored,
 } from './utils'
+import {
+  isBelowMinNotionalRefusal,
+  isPriceBandRefusal,
+  priceBandRepriceTarget,
+  repricesOnPriceBand,
+} from './priceBandReprice'
+import { isMarketBeyondLadder } from './dca/gridBreakpoints'
+import {
+  MARKET_CLOSED_SPELL_GAP_MS,
+  balanceRefusalExpired,
+  balanceRefusalGaveUpNotice,
+  balanceRefusalNotice,
+  marketClosedLevelKey,
+  marketClosedNotice,
+  marketClosedRetryDelay,
+} from './marketClosedRetry'
+import {
+  HeldOutOfBandOrder,
+  OutOfBandNotice,
+  VenuePriceBand,
+  bandForUnnamedRefusal,
+  bandFractionFromReason,
+  holdOutsideKnownBand,
+  heldOutOfBandReason,
+  heldPastLadderReason,
+  isHeldOutOfBandReason,
+  isAheadOfMarket,
+  isWithinBand,
+} from './outOfBandRetry'
 import { UserNotice, userNoticePayload, userNoticeRow } from './userNotice'
 import {
   getSubTypeBehavior,
@@ -123,6 +160,13 @@ import {
   mergeOpenOrdersIntoSnapshot,
   unconfirmedOpenSnapshotIds,
 } from './orderSnapshotMerge'
+import { venueAnswerRegressesRow } from './venueAnswerRegression'
+import {
+  fillsAnswerIsPartialCancel,
+  fillsRefusalIsPermanent,
+  settleFromVenueFills,
+  writeOffFillPages,
+} from './venueFillsWriteOff'
 import { isSpentStatus, siblingClientOrderIds } from './clientOrderIdReissue'
 import QtyStepGuard, {
   decimalsToStep,
@@ -226,6 +270,10 @@ import {
 } from '../db/dbInit'
 import Rabbit from '../db/rabbit'
 import { RunWithDelay } from '../utils/delay'
+import {
+  VENUE_CANCEL_REPLACE_DELAY_MS,
+  isVenueCancelToReplace,
+} from './venueCancelReplace'
 import BotSharedData, { type StreamData } from './shared'
 import SharedStream from './sharedStream'
 import {
@@ -260,7 +308,11 @@ type AccountCBFunctions = {
     expired: boolean,
   ) => Promise<void>
   onNew?: (order: Order, updateTime: number) => Promise<void>
-  onLiquidation?: (order: Order, updateTime: number) => Promise<void>
+  onLiquidation?: (
+    order: Order,
+    updateTime: number,
+    venueQty?: number,
+  ) => Promise<void>
 }
 
 const { findUSDRate, sleep, id } = utils
@@ -499,6 +551,12 @@ export const notEnoughErrors = [
  * `Bot.isErrorNotEnoughBalance` is the in-class caller.
  */
 export const matchesNotEnoughBalance = (errorString: string): boolean =>
+  // A venue lockout is never a funding problem, whatever else its text says.
+  // The balancer answers a held-off Kraken key with "EGeneral:Temporary lockout
+  // (balancer held this key off …)", and the bare 'balance' pattern above
+  // matched inside "balancer": the lockout was reported as "Not enough balance"
+  // and fed into the funds backoff instead of the lockout handling.
+  !isVenueLockout(errorString) &&
   notEnoughErrors.some(
     (e) => errorString.toLowerCase().indexOf(e.toLowerCase()) !== -1,
   )
@@ -650,6 +708,9 @@ const reconcileRateLimitBackoffMs = Number(
   process.env.BOT_RECONCILE_RATE_LIMIT_BACKOFF_MS ?? 1500,
 )
 
+/** paper-trading's reason for a lookup of an order it does not hold. Spec 241. */
+const paperUnknownOrderReason = 'Unknown order'
+
 /**
  * Does this failed lookup mean "the venue says this order does not exist", as
  * opposed to "the call did not succeed"?
@@ -668,12 +729,24 @@ const reconcileRateLimitBackoffMs = Number(
  * those would be exactly the "transient failure rendered as a definitive
  * negative" mistake, with money attached.
  */
-export function isDefinitiveOrderNotFound(res?: {
-  status: StatusEnum
-  reason?: string | null
-  data?: unknown
-}) {
+export function isDefinitiveOrderNotFound(
+  res?: {
+    status: StatusEnum
+    reason?: string | null
+    data?: unknown
+  },
+  exchange?: ExchangeEnum,
+) {
   if (!res || res.status !== StatusEnum.notok) return false
+  // Paper-trading answers a lookup of an order it does not hold with exactly
+  // `Unknown order`, and writes every order before it answers the placement,
+  // so for an order minutes old that is an answer, not propagation lag.
+  // Without it a paper `'-1'` order cut off by a restart was never retired.
+  // Paper venues only, exact match only: Kraken spot's `EOrder:Unknown order`
+  // and every live venue keep the handling below. Spec 241.
+  if (exchange && isPaper(exchange) && res.reason === paperUnknownOrderReason) {
+    return true
+  }
   const reason = `${res.reason ?? ''}`.toLowerCase()
   if (!reason) return false
   // Coinbase: "Coinbase order not found after execution."
@@ -900,6 +973,26 @@ const quantRulesRejection =
 const noExchangeOrderId = '-1'
 
 /**
+ * When a never-acknowledged (`'-1'`) order was attempted, for the venue lookup.
+ *
+ * Venues whose order history is time-windowed (Bybit: 7 days unless a range
+ * is given) can only say "this order does not exist" if they are told how far
+ * back to look; without it an empty answer is not definitive and the row is
+ * asked about forever. Only `'-1'` rows carry the hint: they are the ones the
+ * not-found answer retires, and their `transactTime` is stamped at the
+ * placement attempt. Pure.
+ */
+export function placementTimeHint(order?: {
+  orderId?: string | number
+  transactTime?: number | string
+  updateTime?: number | string
+}) {
+  if (!order || `${order.orderId}` !== noExchangeOrderId) return undefined
+  const at = +(order.transactTime ?? 0) || +(order.updateTime ?? 0)
+  return isFinite(at) && at > 0 ? at : undefined
+}
+
+/**
  * The status to write off an order the venue would no longer describe.
  *
  * Giving up on a lookup used to stamp the row CANCELED whatever it already
@@ -983,6 +1076,14 @@ const orderNeverReachedExchange = 'Order not found: no exchange order id'
  */
 const orderAbsentOnVenue =
   'Order not found: no order under this client order id on the exchange'
+/**
+ * Rows one bot load asks the venue about in
+ * {@link MainBot.retireFinishedDealUnplacedOrders}. The rest wait for the next
+ * load: the sweep is a backstop, not a bulk job. Spec 308.
+ */
+const finishedDealUnplacedSweepLimit = Number(
+  process.env.BOT_FINISHED_DEAL_UNPLACED_SWEEP_LIMIT ?? 20,
+)
 /** Key-scheme version for `MainBot.getNotEnoughOrdersIdByOrder`. Bump when the
  *  key shape changes so counters written under the old scheme are discarded.
  *  Module-level rather than a static member: adding statics to `MainBot`
@@ -1121,6 +1222,11 @@ class MainBot<T extends IMainBot> {
   /** Service restart flag */
   serviceRestart = false
   /**
+   * The last `loadData` took `data` from the Redis `botData` snapshot, so
+   * `data` can disagree with the bot's Mongo document. Spec 253.
+   */
+  dataFromRedis = false
+  /**
    * What the last {@link MainBot.generateGridsOnPrice} call wanted for one
    * level and the least that level may be. Recorded, never acted on, by the
    * sizing routine — see `./gridBudgetGuard`. `null` when nothing was derived.
@@ -1237,6 +1343,19 @@ class MainBot<T extends IMainBot> {
    * it names and for nothing else. See `openOrderBatcher.ts`.
    */
   protected openBatcher: OpenOrderBatcher | null = null
+  /**
+   * Client ids of combo grid orders this process already re-sent once at a
+   * venue's price band (see `priceBandReprice.ts`). A second price refusal of
+   * the same order is not retried again: it is raised as an error instead.
+   */
+  protected priceBandRepriced?: Set<string>
+  /**
+   * Combo grid orders this process could not get onto the book (refused on
+   * price after a re-price, or for balance), keyed by deal, side and grid
+   * level. While any is outstanding on an open deal, the bot's soft `error`
+   * status is not restored: the condition is still live. Spec 246 §4.6.
+   */
+  protected stuckGridOrders?: Map<string, number>
   /** Used pairs */
   pairs: Set<string> = new Set()
   /** Run after loading */
@@ -1440,8 +1559,145 @@ class MainBot<T extends IMainBot> {
   protected isOrderQuarantined(order: Order) {
     if (!orderQuarantineStrikes) return false
     if (!order.quarantine?.since) return false
+    // A `'-1'` order is never skipped: a definitive not-found retires it
+    // (spec 109), and that answer is only heard if it is asked. Quarantine is
+    // older than the retire, so orders it marked first sat skipped for good,
+    // counted as resting though the venue never had them. Spec 306.
+    if (`${order.orderId ?? ''}` === noExchangeOrderId) return false
     this.quarantineSkipped += 1
     return true
+  }
+
+  /**
+   * Retire an order the venue definitively reports as absent when it never
+   * reached the venue, and say whether it did. Never on its own a strike:
+   * it changes nothing unless it retires.
+   *
+   * Never reached the venue and the venue confirms it: retire it, the same
+   * write-off the unknown-order ladder gives a `-1` order (bug #369), so the
+   * bot stops treating it as resting. Spec 109. Its own, shorter age floor
+   * unless the venue's wording is one it gives about just-placed orders.
+   * Spec 177 §1.2. Never on the bot's own "no exchange order id": that answer
+   * was given without asking the venue, so it confirms nothing. Spec 184 §4.4.
+   * The reconnect pass calls it directly. Spec 306.
+   */
+  protected retireNeverPlacedOrder(
+    order: Order,
+    reason: string,
+    now = +new Date(),
+  ): boolean {
+    if (!orderQuarantineStrikes) return false
+    if (
+      reason === orderNeverReachedExchange ||
+      !isRetirableNeverPlacedOrder(
+        order,
+        now,
+        neverPlacedOrderRetireMinAgeMs(reason),
+      )
+    ) {
+      return false
+    }
+    this.handleLog(
+      `Order ${order.clientOrderId} never reached the exchange and the exchange confirms it does not exist (${reason}) — retiring it as CANCELED`,
+    )
+    const retired = { ...order, status: 'CANCELED' as const }
+    this.deleteOrder(order.clientOrderId)
+    this.updateOrderOnDb(retired)
+    return true
+  }
+
+  /**
+   * Of these deal ids, the ones whose deal is finished (closed or canceled)
+   * or has no record at all — never one this process holds. `null` = the
+   * deals could not be read, so nothing may be judged. Grid bots have no
+   * deals: none. Spec 308.
+   */
+  protected async finishedOrMissingDealIds(
+    _dealIds: string[],
+  ): Promise<Set<string> | null> {
+    return new Set()
+  }
+
+  /**
+   * Spec 308. Ask the venue, once per bot load, about each `'-1'` order row
+   * still NEW / PARTIALLY_FILLED on a deal that has finished or is gone.
+   *
+   * Every other reconcile path keys off a held, open deal (`checkOrders`
+   * skips a deal it does not hold), so such a row was never asked about again
+   * and stayed open in Mongo for good. Here it is read from Mongo, not from
+   * the in-memory maps, and:
+   * - a definitive not-found retires it as CANCELED, through the same
+   *   age-floored {@link MainBot.retireNeverPlacedOrder} as every other path;
+   * - a venue answer records what the venue holds on the row: its real id and
+   *   status. Nothing is booked into the finished deal;
+   * - anything else (deferred, failed, ambiguous) leaves the row alone.
+   *
+   * Nothing is ever placed or re-placed from here.
+   */
+  protected async retireFinishedDealUnplacedOrders(now = +new Date()) {
+    if (!this.exchange || !this.data || !orderQuarantineStrikes) return
+    const read = await this.ordersDb.readData(
+      {
+        botId: this.botId,
+        orderId: noExchangeOrderId,
+        status: { $in: ['NEW', 'PARTIALLY_FILLED'] },
+        dealId: { $nin: [null, ''] },
+      } as any,
+      undefined,
+      { sort: { _id: 1 }, limit: finishedDealUnplacedSweepLimit },
+      true,
+    )
+    if (read.status !== StatusEnum.ok) {
+      this.handleWarn(
+        `Cannot read the unconfirmed orders of finished deals: ${read.reason}`,
+      )
+      return
+    }
+    const rows = (read.data?.result ?? []).filter(
+      (r) =>
+        !!r.dealId &&
+        isRetirableNeverPlacedOrder(r, now, neverPlacedOrderRetireMinAgeMs()),
+    )
+    if (!rows.length) return
+    const finished = await this.finishedOrMissingDealIds([
+      ...new Set(rows.map((r) => `${r.dealId}`)),
+    ])
+    if (!finished) return
+    for (const row of rows) {
+      if (!finished.has(`${row.dealId}`)) continue
+      // The lookup reads the order from the map: its placement time bounds
+      // the venue search, and the client-id resolution needs it held.
+      const wasHeld = !!this.getOrderFromMap(row.clientOrderId)
+      const order = this.getOrderFromMap(row.clientOrderId) ?? row
+      if (!wasHeld) this.setOrder(order, false)
+      const venue = await this.getOrderForReconcile(order, { pace: true })
+      const release = () => {
+        if (!wasHeld) this.deleteOrder(order.clientOrderId, false)
+      }
+      if (isReconcileDeferred(venue)) {
+        release()
+      } else if (isDefinitiveOrderNotFound(venue, this.data?.exchange)) {
+        if (!this.retireNeverPlacedOrder(order, `${venue?.reason}`, now)) {
+          release()
+        }
+      } else if (venue?.status === StatusEnum.ok && venue.data) {
+        const updated = await this.mergeCommonOrderWithOrder(venue.data, order)
+        this.handleWarn(
+          `Order ${order.clientOrderId} of finished deal ${order.dealId} is ${updated.status} on the exchange (${updated.orderId}) — recorded, not booked into the deal`,
+        )
+        this.updateOrderOnDb(updated)
+        if (
+          wasHeld &&
+          (updated.status === 'NEW' || updated.status === 'PARTIALLY_FILLED')
+        ) {
+          this.setOrder(updated, false)
+        } else {
+          this.deleteOrder(order.clientOrderId, false)
+        }
+      } else {
+        release()
+      }
+    }
   }
 
   /**
@@ -1456,28 +1712,7 @@ class MainBot<T extends IMainBot> {
     if (!orderQuarantineStrikes) return false
     const now = +new Date()
     const runId = this.orderCheckRunId || `${now}`
-    // Never reached the venue and the venue confirms it: retire it, the same
-    // write-off the unknown-order ladder gives a `-1` order (bug #369), so the
-    // bot stops treating it as resting. Spec 109. Its own, shorter age floor
-    // unless the venue's wording is one it gives about just-placed orders.
-    // Spec 177 §1.2. Never on the bot's own "no exchange order id": that answer
-    // was given without asking the venue, so it confirms nothing. Spec 184 §4.4.
-    if (
-      reason !== orderNeverReachedExchange &&
-      isRetirableNeverPlacedOrder(
-        order,
-        now,
-        neverPlacedOrderRetireMinAgeMs(reason),
-      )
-    ) {
-      this.handleLog(
-        `Order ${order.clientOrderId} never reached the exchange and the exchange confirms it does not exist (${reason}) — retiring it as CANCELED`,
-      )
-      const retired = { ...order, status: 'CANCELED' as const }
-      this.deleteOrder(order.clientOrderId)
-      this.updateOrderOnDb(retired)
-      return true
-    }
+    if (this.retireNeverPlacedOrder(order, reason, now)) return true
     // Too young to judge. A venue that says "unknown order id" about an order
     // placed minutes ago is describing its own propagation lag. Use the most
     // recent timestamp we have, and refuse to judge at all when we have none —
@@ -2047,6 +2282,731 @@ class MainBot<T extends IMainBot> {
     return at !== undefined && Date.now() - at <= ownCancelTtlMs
   }
 
+  /**
+   * Orders the venue cancelled after they rested, waiting for
+   * {@link MainBot#flushVenueCanceled}, by client order id. Spec 247.
+   */
+  protected venueCanceledOrders?: Map<string, Order>
+
+  /**
+   * Does this engine place `order` back when the venue cancels it? Engines
+   * opt in per order type: grid levels (grid bot, spec 201), combo grid
+   * levels (spec 179) and DCA/Combo safety orders. Take-profits stay out:
+   * spec 095 re-plans the deal's take-profit rather than re-sending the
+   * cancelled order, and defers while an orders check holds the book.
+   * Spec 247.
+   */
+  protected replacesVenueCancel(_order: Order): boolean {
+    return false
+  }
+
+  /**
+   * Place one venue-cancelled order back, if the engine still wants that
+   * level. Returns whether an order was sent. Spec 247.
+   */
+  protected async replaceVenueCanceled(_order: Order): Promise<boolean> {
+    return false
+  }
+
+  /**
+   * Called by `processOrderQueue` for every cancel report, after the engine's
+   * own cancel callback. Queues the ones to place back. Spec 247.
+   */
+  protected noteVenueCancel(order: Order) {
+    if (!isVenueCancelToReplace(order, this.isOwnCancel(order.clientOrderId))) {
+      return
+    }
+    if (!this.replacesVenueCancel(order)) {
+      return
+    }
+    ;(this.venueCanceledOrders ??= new Map()).set(order.clientOrderId, order)
+    this.handleLog(
+      `Order ${order.clientOrderId} (${order.typeOrder}) was cancelled on the exchange after resting, it will be placed again`,
+    )
+    this.scheduleVenueCanceled(this.botId)
+  }
+
+  /** One pass per burst of venue cancels. Spec 247. */
+  @RunWithDelay(
+    (botId: string) => `flushVenueCanceled-${botId}`,
+    VENUE_CANCEL_REPLACE_DELAY_MS,
+  )
+  scheduleVenueCanceled(_botId: string) {
+    this.flushVenueCanceled().catch((e) =>
+      this.handleWarn(
+        `Cannot place cancelled orders again: ${(e as Error)?.message ?? e}`,
+      ),
+    )
+  }
+
+  /** Hand each queued venue cancel to the engine. Spec 247. */
+  protected async flushVenueCanceled(): Promise<void> {
+    const queued = [...(this.venueCanceledOrders?.values() ?? [])]
+    this.venueCanceledOrders?.clear()
+    if (!queued.length || !this.data) {
+      return
+    }
+    if (
+      this.data.status !== BotStatusEnum.open &&
+      this.data.status !== BotStatusEnum.range
+    ) {
+      return
+    }
+    if (!this.shouldProceed()) {
+      return
+    }
+    const placed = await this.replaceVenueCanceledBatch(this.botId, queued)
+    this.handleLog(
+      `Placed ${placed}/${queued.length} order(s) again after exchange cancels`,
+    )
+  }
+
+  /**
+   * Place one burst of venue cancels back; returns how many were sent. One
+   * `replaceVenueCanceled` per order unless the engine places a burst as one
+   * locked pass (the grid bot). Spec 247.
+   */
+  protected async replaceVenueCanceledBatch(
+    _botId: string,
+    orders: Order[],
+  ): Promise<number> {
+    let placed = 0
+    for (const o of orders) {
+      try {
+        if (await this.replaceVenueCanceled(o)) {
+          placed++
+        }
+      } catch (e) {
+        this.handleWarn(
+          `Cannot place ${o.clientOrderId} again: ${(e as Error)?.message ?? e}`,
+        )
+      }
+    }
+    return placed
+  }
+
+  /**
+   * Orders refused on a closed market (spec 248) or for insufficient balance
+   * (spec 271), by level, waiting for a retry.
+   */
+  protected marketClosedOrders?: Map<string, Order>
+  /**
+   * Per level: refusals in the current spell, when the last came, and when the
+   * spell's first came (the balance give-up clock, spec 271).
+   */
+  protected marketClosedAttempts?: Map<
+    string,
+    { attempts: number; at: number; firstAt?: number }
+  >
+  /** Per pair: when the user was last told its market is closed. */
+  protected marketClosedNoticedAt?: Map<string, number>
+
+  /**
+   * Keep a refused `order` by level and schedule the retry pass, backing off
+   * while the refusals continue. Returns the level's spell, or `null` when the
+   * engine does not place this order type back. The caller decides whether to
+   * hold it (`hold: false` only counts the refusal). Spec 248, spec 271.
+   */
+  protected holdRefusedForRetry(
+    order: Order,
+    why: string,
+    hold = true,
+  ): { attempt: number; firstAt: number; delay: number } | null {
+    if (!this.replacesVenueCancel(order)) {
+      return null
+    }
+    const now = Date.now()
+    const key = marketClosedLevelKey(order)
+    const attempts = (this.marketClosedAttempts ??= new Map())
+    const prev = attempts.get(key)
+    const sameSpell = !!prev && now - prev.at < MARKET_CLOSED_SPELL_GAP_MS
+    const attempt = sameSpell && prev ? prev.attempts + 1 : 0
+    const firstAt = sameSpell && prev ? (prev.firstAt ?? prev.at) : now
+    attempts.delete(key)
+    attempts.set(key, { attempts: attempt, at: now, firstAt })
+    if (attempts.size > 1000) {
+      const oldest = attempts.keys().next().value
+      if (oldest !== undefined) {
+        attempts.delete(oldest)
+      }
+    }
+    const delay = marketClosedRetryDelay(attempt)
+    if (!hold) {
+      attempts.delete(key)
+      return { attempt, firstAt, delay }
+    }
+    ;(this.marketClosedOrders ??= new Map()).set(key, order)
+    this.handleLog(
+      `Order ${order.clientOrderId} (${order.typeOrder}) refused, ${why}. Retry in ${Math.round(delay / 60000)} min`,
+    )
+    this.scheduleMarketClosedRetry(this.botId, delay)
+    return { attempt, firstAt, delay }
+  }
+
+  /** Tell the user `message` once per `key` per spell. Spec 248, spec 271. */
+  protected noticeOncePerSpell(key: string, message: string, symbol: string) {
+    const now = Date.now()
+    const noticed = (this.marketClosedNoticedAt ??= new Map())
+    const lastNotice = noticed.get(key)
+    noticed.set(key, now)
+    if (!lastNotice || now - lastNotice >= MARKET_CLOSED_SPELL_GAP_MS) {
+      this.postUserNotice(
+        message,
+        symbol,
+        MessageTypeEnum.warning,
+        'Bot warning',
+        key.startsWith('balance|') ? 'Not enough balance' : marketClosed,
+      ).catch(() => undefined)
+    }
+  }
+
+  /**
+   * The venue refused `order` because its market is closed. Keep it and place
+   * it again later, through the same engine hook that places back a venue
+   * cancel (spec 247), backing off while the market stays closed. The user is
+   * told once per pair per closed spell. Spec 248.
+   */
+  protected noteMarketClosedRefusal(order: Order) {
+    if (
+      !this.holdRefusedForRetry(order, `${order.symbol} market is closed`)
+    ) {
+      return
+    }
+    this.noticeOncePerSpell(
+      order.symbol,
+      marketClosedNotice(order.symbol),
+      order.symbol,
+    )
+  }
+
+  /**
+   * The venue (or the local not-enough-balance cooldown standing in for it)
+   * refused a DCA / Combo safety order for insufficient balance. Keep it by
+   * level and place it again on the closed-market back-off (5 min doubling to
+   * 60 min), as a limit at the level's own price ({@link
+   * MainBot#replaceVenueCanceled}). After {@link BALANCE_REFUSAL_GIVE_UP_MS}
+   * of refusals the bot stops and hands the level to
+   * {@link MainBot#giveUpBalanceRefusedLevel}. Spec 271.
+   */
+  protected noteBalanceRefusal(order: Order) {
+    if (
+      order.typeOrder !== TypeOrderEnum.dealRegular ||
+      order.type === 'MARKET'
+    ) {
+      return
+    }
+    const key = marketClosedLevelKey(order)
+    const prev = this.marketClosedAttempts?.get(key)
+    const now = Date.now()
+    const expired =
+      !!prev &&
+      now - prev.at < MARKET_CLOSED_SPELL_GAP_MS &&
+      balanceRefusalExpired(prev.firstAt ?? prev.at, now)
+    const spell = this.holdRefusedForRetry(
+      order,
+      `not enough balance for ${order.symbol}`,
+      !expired,
+    )
+    if (!spell) {
+      return
+    }
+    if (expired) {
+      this.marketClosedOrders?.delete(key)
+      this.handleLog(
+        `Order ${order.clientOrderId} (${order.typeOrder}) refused for balance since ${new Date(spell.firstAt).toISOString()}, giving up on level ${order.ladderLevel ?? order.origPrice}`,
+      )
+      this.giveUpBalanceRefusedLevel(order).catch((e) =>
+        this.handleWarn(
+          `Cannot record level ${order.origPrice} as skipped: ${(e as Error)?.message ?? e}`,
+        ),
+      )
+      return
+    }
+    if (spell.attempt === 0) {
+      this.noticeOncePerSpell(
+        `balance|${order.symbol}`,
+        balanceRefusalNotice(order.symbol),
+        order.symbol,
+      )
+    }
+  }
+
+  /**
+   * The bot stopped retrying a safety order refused for balance (spec 271).
+   * The DCA engine records the level as skipped; this default only tells the
+   * user, and the level is left to the engine's next ladder rebuild.
+   */
+  protected async giveUpBalanceRefusedLevel(order: Order): Promise<void> {
+    await this.postUserNotice(
+      balanceRefusalGaveUpNotice({
+        symbol: order.symbol,
+        price: order.origPrice || order.price,
+        level: order.ladderLevel,
+        recorded: false,
+      }),
+      order.symbol,
+      MessageTypeEnum.warning,
+      'Bot warning',
+      'Not enough balance',
+    )
+  }
+
+  /** One retry pass per bot; the latest refusal sets the wait. Spec 248. */
+  @RunWithDelay(
+    (botId: string) => `retryMarketClosed-${botId}`,
+    (_botId: string, delay: number) => delay,
+  )
+  scheduleMarketClosedRetry(_botId: string, _delay: number) {
+    this.flushMarketClosed().catch((e) =>
+      this.handleWarn(
+        `Cannot retry orders refused on a closed market: ${(e as Error)?.message ?? e}`,
+      ),
+    )
+  }
+
+  /** Place every order held for a closed market again. Spec 248. */
+  protected async flushMarketClosed(): Promise<void> {
+    const queued = [...(this.marketClosedOrders?.values() ?? [])]
+    this.marketClosedOrders?.clear()
+    if (!queued.length || !this.data) {
+      return
+    }
+    // `error` is soft: the refusal being retried is what raised it, and the
+    // placement pass clears it once the venue accepts (spec 271).
+    if (
+      this.data.status !== BotStatusEnum.open &&
+      this.data.status !== BotStatusEnum.range &&
+      this.data.status !== BotStatusEnum.error
+    ) {
+      return
+    }
+    if (!this.shouldProceed()) {
+      return
+    }
+    const placed = await this.replaceVenueCanceledBatch(this.botId, queued)
+    this.handleLog(
+      `Sent ${placed}/${queued.length} order(s) again after a closed-market or balance refusal`,
+    )
+  }
+
+  /**
+   * Orders refused for sitting too far ahead of the price, by level, with the
+   * band the venue named. Spec 250.
+   */
+  protected outOfBandOrders?: Map<
+    string,
+    { order: Order; band: number; since: number }
+  >
+  protected outOfBandFlushing = false
+
+  /**
+   * The venue refused `order` because it is more than its band away from the
+   * price, and the price has not reached it. Keep it by level and place it
+   * again once a price tick brings it inside the band
+   * ({@link MainBot#checkOutOfBandOrders}). Spec 250.
+   */
+  protected async noteOutOfBandRefusal(order: Order, reason: string) {
+    if (!this.holdsOutOfBand(order)) {
+      return
+    }
+    let band = bandFractionFromReason(reason)
+    let side: string | undefined
+    let market: number | undefined
+    if (!band && isPriceBandRefusal(reason, false)) {
+      // Binance's `Filter failure: PERCENT_PRICE_BY_SIDE` names no limit, and
+      // its band differs by side: take it from the pair's filter, else a
+      // default, capped by the distance just refused.
+      market = await this.getLatestPrice(order.symbol)
+      const ed = await this.getExchangeInfo(order.symbol).catch(() => null)
+      const price = Number(order.origPrice) || Number(order.price)
+      const found = bandForUnnamedRefusal({
+        side: order.side,
+        price,
+        market,
+        priceMultiplier: ed?.priceMultiplier,
+      })
+      if (!found) {
+        return
+      }
+      if (!found.fromFilter) {
+        this.handleWarn(
+          `Order ${order.clientOrderId} refused on the price band (${reason}) and ${order.symbol} has no price band filter in its exchange info: holding it with a ${Math.round(found.band * 100)}% band`,
+        )
+      }
+      band = found.band
+      side = order.side
+    }
+    if (!band) {
+      return
+    }
+    // Remember the venue's band for the pair, so the next attempt at any
+    // order outside it (a reload rebuilding the grid) is held here instead of
+    // being refused again.
+    if (this.data?.exchange) {
+      VenuePriceBand.record(this.data.exchange, order.symbol, band, side).catch(
+        () => undefined,
+      )
+    }
+    market ??= await this.getLatestPrice(order.symbol)
+    this.holdOutOfBand(order, band, market)
+  }
+
+  /**
+   * Safety orders held instead of being moved to the market (spec 294), by
+   * level: `beyondLadder` while the market is past the deal's whole DCA
+   * ladder, `notional` after the re-priced order was refused as below the
+   * venue's minimum value, until the market is no longer through the level.
+   */
+  protected pastLadderHeld?: Map<
+    string,
+    { kind: 'beyondLadder' | 'notional'; since: number }
+  >
+
+  /**
+   * The DCA ladder of `order`'s deal: its start price and its deepest safety
+   * level on the order's side. Engines with deals override it; `undefined`
+   * means unknown, and nothing is held past it.
+   */
+  protected dealLadder(
+    _order: Order,
+  ): { start: number; end: number } | undefined {
+    return undefined
+  }
+
+  /** Is the market past `order`'s deal ladder (spec 294 §1.4)? */
+  protected isBeyondDealLadder(order: Order, market: number): boolean {
+    if (order.typeOrder !== TypeOrderEnum.dealRegular) {
+      return false
+    }
+    const ladder = this.dealLadder(order)
+    return (
+      !!ladder &&
+      isMarketBeyondLadder(market, ladder.start, ladder.end, order.side === 'BUY')
+    )
+  }
+
+  /** Should a level held past the ladder still be held at `market`? */
+  protected stillHeldPastLadder(
+    order: Order,
+    kind: 'beyondLadder' | 'notional',
+    market: number,
+  ): boolean {
+    if (this.isBeyondDealLadder(order, market)) {
+      return true
+    }
+    if (kind === 'beyondLadder') {
+      return false
+    }
+    // Held after a below-minimum refusal at the market: until the level's own
+    // price is a resting limit again.
+    const level = Number(order.origPrice) || Number(order.price)
+    return order.side === 'BUY' ? market < level : market > level
+  }
+
+  /**
+   * Hold a safety order by level instead of moving it to the market, and tell
+   * the user once per level, as a warning (spec 294).
+   */
+  protected async holdPastLadder(
+    order: Order,
+    kind: 'beyondLadder' | 'notional',
+    market: number,
+  ) {
+    const held = (this.pastLadderHeld ??= new Map())
+    const key = marketClosedLevelKey(order)
+    const price = Number(order.origPrice) || Number(order.price)
+    const deepest = this.dealLadder(order)?.end
+    const prev = held.get(key)
+    if (!prev) {
+      this.handleLog(
+        kind === 'beyondLadder'
+          ? `Order ${order.clientOrderId} ${order.side} ${price}: ${order.symbol} at ${market} is past deal ${order.dealId}'s deepest DCA level ${deepest}. Not moved to the market; held until the price is back within the ladder`
+          : `Order ${order.clientOrderId} ${order.side} ${price}: moved to the market ${market} it is below the exchange minimum value. Held until the price is back at the level`,
+      )
+    }
+    held.delete(key)
+    held.set(key, { kind, since: prev?.since ?? Date.now() })
+    if (held.size > 1000) {
+      const oldest = held.keys().next().value
+      if (oldest !== undefined) {
+        held.delete(oldest)
+      }
+    }
+    if (
+      !this.data ||
+      (this.data.status !== BotStatusEnum.open &&
+        this.data.status !== BotStatusEnum.range) ||
+      !(await OutOfBandNotice.claim(this.botId, `${key}|pastLadder`))
+    ) {
+      return
+    }
+    const side = order.side === 'BUY' ? 'buy' : 'sell'
+    const message =
+      kind === 'beyondLadder'
+        ? `DCA order ${side} at ${price} is waiting for the price: the ${order.symbol} price ${market} is past the deal's deepest DCA level${deepest ? ` ${deepest}` : ''}, so the order is not moved to the price. It will be placed when the price is back within the deal's DCA range`
+        : `DCA order ${side} at ${price} is waiting for the price: moved to the ${order.symbol} price ${market} it would be below the exchange's minimum order value. It will be placed at its own price when the price is back at it`
+    await this.processError(
+      this.botId,
+      orderWaitingForPrice,
+      false,
+      false,
+      true,
+      message,
+      Date.now(),
+      message,
+      false,
+      order.symbol,
+    )
+  }
+
+  /**
+   * Which refused orders are held out of the price band and placed once the
+   * price comes near: those the engine places back after a venue cancel, and
+   * a deal's take profit where the engine opts it in.
+   */
+  protected holdsOutOfBand(order: Order): boolean {
+    return (
+      this.replacesVenueCancel(order) || this.holdsTakeProfitOutOfBand(order)
+    )
+  }
+
+  /** Engines with deals hold a refused take profit (DCA and Combo). */
+  protected holdsTakeProfitOutOfBand(_order: Order): boolean {
+    return false
+  }
+
+  /**
+   * Tell the user once that `order` waits for the price: once per level, and
+   * for a take profit once per deal, across reloads. A warning, never a bot
+   * error, and nothing for a bot that is not running.
+   */
+  protected async noticeHeldOutOfBand(
+    order: Order,
+    band: number,
+    market: number,
+  ) {
+    if (
+      !this.data ||
+      (this.data.status !== BotStatusEnum.open &&
+        this.data.status !== BotStatusEnum.range)
+    ) {
+      return
+    }
+    const takeProfit = order.typeOrder === TypeOrderEnum.dealTP
+    const key = takeProfit
+      ? `${order.dealId ?? ''}|${TypeOrderEnum.dealTP}`
+      : marketClosedLevelKey(order)
+    if (!(await OutOfBandNotice.claim(this.botId, key))) {
+      return
+    }
+    const price = Number(order.origPrice) || Number(order.price)
+    const side = order.side === 'BUY' ? 'buy' : 'sell'
+    const away = `more than ${Math.round(band * 100)}% from the ${order.symbol} price ${market}, which ${this.data.exchange} refuses`
+    const message = takeProfit
+      ? `Deal ${order.dealId} has no take profit on the exchange: its take profit, a ${side} at ${price}, is ${away}. It will be placed when the price is within range`
+      : `${order.typeOrder === TypeOrderEnum.dealRegular ? 'DCA order' : 'Grid order'} ${side} at ${price} is waiting for the price: it is ${away}. It will be placed when the price is within range`
+    if (takeProfit) {
+      // One row per deal. `processError` coalesces by bot and subType, so a
+      // second deal's notice only raised the first one's count and kept its
+      // deal and pair. The claim above already makes this once per deal.
+      await this.postUserNotice(
+        message,
+        order.symbol,
+        MessageTypeEnum.warning,
+        'Bot warning',
+        positionLeftOpen,
+      )
+      return
+    }
+    await this.processError(
+      this.botId,
+      orderWaitingForPrice,
+      false,
+      false,
+      true,
+      message,
+      Date.now(),
+      message,
+      false,
+      order.symbol,
+    )
+  }
+
+  /**
+   * Keep `order` by level until a tick brings it within `band` of the price.
+   * Returns whether it was held (it must be ahead of the market).
+   */
+  protected holdOutOfBand(order: Order, band: number, market: number): boolean {
+    const price = Number(order.origPrice) || Number(order.price)
+    if (!isAheadOfMarket(order.side, price, market)) {
+      return false
+    }
+    const held = (this.outOfBandOrders ??= new Map())
+    const key = marketClosedLevelKey(order)
+    const prev = held.get(key)
+    if (!prev) {
+      this.handleLog(
+        `Order ${order.clientOrderId} (${order.typeOrder}) ${order.side} ${price} is more than ${Math.round(band * 100)}% from ${order.symbol} at ${market}, which the exchange refuses. It will be placed when the price is within range`,
+      )
+    }
+    held.delete(key)
+    held.set(key, { order, band, since: prev?.since ?? Date.now() })
+    if (held.size > 1000) {
+      const oldest = held.keys().next().value
+      if (oldest !== undefined) {
+        held.delete(oldest)
+      }
+    }
+    if (!prev) {
+      this.markHeldOutOfBandDirty(order.dealId)
+      this.noticeHeldOutOfBand(order, band, market).catch(() => undefined)
+    }
+    return true
+  }
+
+  /**
+   * A take profit the venue took: any take profit still held for that deal is
+   * stale (an earlier price of it), and the chart must stop showing it.
+   */
+  protected dropHeldTakeProfits(order: Order) {
+    const held = this.outOfBandOrders
+    if (
+      !held?.size ||
+      order.typeOrder !== TypeOrderEnum.dealTP ||
+      !this.holdsTakeProfitOutOfBand(order)
+    ) {
+      return
+    }
+    for (const [key, h] of held) {
+      if (
+        h.order.dealId === order.dealId &&
+        h.order.typeOrder === TypeOrderEnum.dealTP
+      ) {
+        held.delete(key)
+        this.markHeldOutOfBandDirty(order.dealId)
+      }
+    }
+  }
+
+  protected markHeldOutOfBandDirty(dealId?: string | null) {
+    if (!dealId) {
+      return
+    }
+    ;(this.heldOutOfBandDirty ??= new Set()).add(dealId)
+    this.scheduleHeldOutOfBandPublish(this.botId)
+  }
+
+  /** The orders held out of the price band for one deal, for the chart. */
+  protected heldOutOfBandForDeal(dealId: string): HeldOutOfBandOrder[] {
+    const out: HeldOutOfBandOrder[] = []
+    for (const { order, band, since } of this.outOfBandOrders?.values() ?? []) {
+      if (order.dealId !== dealId) {
+        continue
+      }
+      out.push({
+        side: order.side,
+        price: Number(order.origPrice) || Number(order.price),
+        qty: Number(order.origQty),
+        typeOrder: order.typeOrder,
+        minigridId: order.minigridId ?? null,
+        dcaLevel: order.dcaLevel ?? null,
+        band,
+        since,
+      })
+    }
+    return out.sort((a, b) => b.price - a.price)
+  }
+
+  /** Deals whose held set changed since the last publish. */
+  protected heldOutOfBandDirty?: Set<string>
+
+  /** One publish per burst of holds/releases (a grid rebuild holds many). */
+  @RunWithDelay(
+    (botId: string) => `publishHeldOutOfBand-${botId}`,
+    2000,
+  )
+  scheduleHeldOutOfBandPublish(_botId: string) {
+    this.flushHeldOutOfBandPublish()
+  }
+
+  protected flushHeldOutOfBandPublish() {
+    const dirty = [...(this.heldOutOfBandDirty ?? [])]
+    this.heldOutOfBandDirty?.clear()
+    for (const dealId of dirty) {
+      try {
+        this.publishHeldOutOfBand(dealId, this.heldOutOfBandForDeal(dealId))
+      } catch (e) {
+        this.handleWarn(
+          `Cannot publish held orders of deal ${dealId}: ${(e as Error)?.message ?? e}`,
+        )
+      }
+    }
+  }
+
+  /**
+   * Store a deal's held orders where the dashboard reads them
+   * (`deal.heldOrders`). Engines with deals override it.
+   */
+  protected publishHeldOutOfBand(
+    _dealId: string,
+    _held: HeldOutOfBandOrder[],
+  ): void {}
+
+  /**
+   * On a price for `symbol`, place every held order the price has come within
+   * range of. Spec 250.
+   */
+  protected checkOutOfBandOrders(symbol: string, price: number) {
+    const held = this.outOfBandOrders
+    if (!held?.size || this.outOfBandFlushing || !(price > 0)) {
+      return
+    }
+    const due: Order[] = []
+    for (const [key, { order, band }] of held) {
+      if (order.symbol !== symbol) {
+        continue
+      }
+      const at = Number(order.origPrice) || Number(order.price)
+      if (isWithinBand(at, price, band)) {
+        held.delete(key)
+        due.push(order)
+        this.markHeldOutOfBandDirty(order.dealId)
+      }
+    }
+    if (!due.length) {
+      return
+    }
+    this.outOfBandFlushing = true
+    this.flushOutOfBand(due, symbol, price)
+      .catch((e) =>
+        this.handleWarn(
+          `Cannot place orders held out of the price band: ${(e as Error)?.message ?? e}`,
+        ),
+      )
+      .finally(() => {
+        this.outOfBandFlushing = false
+      })
+  }
+
+  protected async flushOutOfBand(
+    due: Order[],
+    symbol: string,
+    price: number,
+  ): Promise<void> {
+    if (
+      !this.data ||
+      (this.data.status !== BotStatusEnum.open &&
+        this.data.status !== BotStatusEnum.range) ||
+      !this.shouldProceed()
+    ) {
+      return
+    }
+    const placed = await this.replaceVenueCanceledBatch(this.botId, due)
+    this.handleLog(
+      `${symbol} at ${price}: sent ${placed}/${due.length} order(s) held out of the price band`,
+    )
+  }
+
   /** Record that the venue refused `clientOrderId` and it was written off. Spec 221. */
   protected noteWrittenOffClientOrderId(clientOrderId: string | undefined) {
     if (!clientOrderId) {
@@ -2247,7 +3207,13 @@ class MainBot<T extends IMainBot> {
     }
   }
 
-  saveProfitToDb(usd: number, time: number) {
+  /**
+   * Books a realized profit into the account statistics. `fiat` is the same
+   * profit in the currency it was made in; when that is a reporting fiat (EUR
+   * on LINK-EUR) it is kept beside the USD value so the statistics can show it
+   * at face value instead of round-tripping it through USD.
+   */
+  saveProfitToDb(usd: number, time: number, fiat?: FiatProfitPart) {
     const hours = new Date(time)
     hours.setMinutes(0, 0, 0)
     const terminal =
@@ -2267,7 +3233,7 @@ class MainBot<T extends IMainBot> {
           ? { exchangeUUID: this.data.exchangeUUID }
           : {}),
       },
-      { $inc: { profitUsd: usd } },
+      { $inc: profitByHourInc(usd, fiat) },
       undefined,
       true,
       true,
@@ -2625,7 +3591,7 @@ class MainBot<T extends IMainBot> {
    * This bot's order under a client order id: from memory, else its stored
    * row. A failed read answers `undefined`, as for an unknown id.
    */
-  private async findOwnOrder(clientOrderId: string): Promise<Order | undefined> {
+  protected async findOwnOrder(clientOrderId: string): Promise<Order | undefined> {
     const held = this.getOrderFromMap(clientOrderId)
     if (held) {
       return held
@@ -3867,6 +4833,24 @@ class MainBot<T extends IMainBot> {
       return
     }
     this.handleWarn(`User action refused | ${reason}`)
+    await this.postUserNotice(reason, symbol, type, 'Bot warning')
+  }
+
+  /**
+   * Write one shown bot message and emit it at once (the body of
+   * {@link MainBot#reportUserRefusal}). Callers that are not a click must
+   * rate-limit themselves; this groups nothing. Spec 248.
+   */
+  protected async postUserNotice(
+    reason: string,
+    symbol?: string,
+    type: MessageTypeEnum = MessageTypeEnum.warning,
+    event = 'Bot warning',
+    subType?: string,
+  ): Promise<void> {
+    if (this.ignoreErrors) {
+      return
+    }
     this.pushLogs(reason, 'warning')
     try {
       const time = Date.now()
@@ -3886,11 +4870,12 @@ class MainBot<T extends IMainBot> {
         paperContext: !!this.data?.paperContext,
         // @ts-ignore grid settings carry no `type`
         terminal: this.data?.settings?.type === DCATypeEnum.terminal,
+        ...(subType ? { subType } : {}),
       }
       this.botEventDb.createData({
         userId: this.userId,
         botId: this.botId,
-        event: 'Bot warning',
+        event,
         botType: this.botType,
         description: `Warning: ${reason}`,
         paperContext: !!this.data?.paperContext,
@@ -3966,6 +4951,14 @@ class MainBot<T extends IMainBot> {
     }
     const errorString =
       typeof e === 'string' ? e : (e?.message ?? 'Unknown error')
+    // An order held out of the price band (spec 264) comes back to callers
+    // that send with `returnError` as a refusal string. It is waiting for the
+    // price, already noticed once by `noticeHeldOutOfBand`, and must never put
+    // the bot in error or write an error row.
+    if (isHeldOutOfBandReason(errorString)) {
+      this.handleDebug(`Not reported, order held for the price: ${errorString}`)
+      return
+    }
     // @ts-ignore
     const terminal = this.data?.settings.type === DCATypeEnum.terminal
     const message = `${
@@ -3977,6 +4970,10 @@ class MainBot<T extends IMainBot> {
     const time = new Date().getTime()
     const subType = this.getErrorSubType(errorString)
 
+    // Binance's price-band refusal is reported where the order is held: one
+    // `Order waiting for price` (a take profit: `Position left open`) notice
+    // per held level (`noticeHeldOutOfBand`). Here, per refusal and under
+    // `Order params`, it would put the bot in error on every retry.
     if (message.indexOf('PERCENT_PRICE') !== -1) {
       return
     }
@@ -4301,6 +5298,20 @@ class MainBot<T extends IMainBot> {
   }
 
   /**
+   * Spec 313. Called for a refused order before it is reported. A bot that
+   * answers `true` takes the refusal as "the position this close was meant
+   * to reduce is already flat" and ends the close itself, so the refusal is
+   * not reported to the user and does not put the bot into error. Default:
+   * every refusal is reported, as before.
+   */
+  protected async closeRefusedOnFlatPosition(
+    _order: Order,
+    _reason: string,
+  ): Promise<boolean> {
+    return false
+  }
+
+  /**
    * Prepare order message
    *
    * Send it via socket to subscribers
@@ -4337,6 +5348,7 @@ class MainBot<T extends IMainBot> {
       )
     }
     this.updateNotEnoughBalanceErrors(order)
+    this.markGridOrderStuck(order)
     let message = `Not enough balance Order id: ${order.clientOrderId}, side: ${
       order.side === 'BUY' ? 'buy' : 'sell'
     }, price - ${order.price} , order type: ${
@@ -4373,6 +5385,10 @@ class MainBot<T extends IMainBot> {
     message = `${message}, balance total - ${
       (balance?.free ?? 0) + (balance?.locked ?? 0)
     } ${asset}, free - ${free} ${asset}, required - ${required} ${asset}`
+    // `errorString` is the venue's own refusal (it matched a venue wording
+    // above). Quote it: the figures before it are our stored balance row,
+    // which can disagree with what the venue counts as spendable.
+    message = `${message}, exchange reply - ${errorString}`
     if (order.typeOrder !== TypeOrderEnum.stab) {
       if (setError || sendError) {
         this.botEventDb
@@ -4683,7 +5699,9 @@ class MainBot<T extends IMainBot> {
 
   redisSubCb(msg: string) {
     try {
-      return this.priceUpdateCallback(this.botId, JSON.parse(msg))
+      const parsed = JSON.parse(msg) as PriceMessage
+      this.checkOutOfBandOrders(parsed?.symbol, +parsed?.price)
+      return this.priceUpdateCallback(this.botId, parsed)
     } catch (e) {
       this.handleErrors(
         `${(e as Error)?.message ?? e}`,
@@ -4725,6 +5743,7 @@ class MainBot<T extends IMainBot> {
   ): Promise<void | boolean> {
     const id = this.startMethod('loadData')
     this.handleLog('Load data start')
+    this.dataFromRedis = false
     if (this.serviceRestart && !this.secondRestart && !SKIP_REDIS) {
       const botData = await this.getFromRedis<typeof this.data>('botData')
       const poisoned = poisonedSnapshotProfitField(botData)
@@ -4747,6 +5766,7 @@ class MainBot<T extends IMainBot> {
           )
         } else {
           this.data = botData
+          this.dataFromRedis = true
           this.handleLog('Read bot data from redis')
         }
       }
@@ -4780,6 +5800,7 @@ class MainBot<T extends IMainBot> {
         this.handleLog('Read bot data')
         if (dbData.status === StatusEnum.ok) {
           this.data = dbData.data.result
+          this.dataFromRedis = false
         }
       }
     }
@@ -5700,8 +6721,13 @@ class MainBot<T extends IMainBot> {
    * field, and a deal that predates it must not be read as "no holder" and
    * reported to the user as a leftover.
    */
-  private async findOpposingDealHolder(
+  protected async findOpposingDealHolder(
     symbol: string,
+    /**
+     * Spec 262: count only deals of this strategy. Omitted at bot start,
+     * where `loadData` has already read the position's side from the venue.
+     */
+    strategy?: StrategyEnum,
   ): Promise<OpposingHolder> {
     try {
       if (!this.userId || !this.botId) {
@@ -5726,6 +6752,7 @@ class MainBot<T extends IMainBot> {
           isDeleted: { $ne: true },
           botId: { $ne: `${this.botId}` },
           paperContext: paperContext ? { $eq: true } : { $ne: true },
+          ...(strategy ? { strategy } : {}),
         },
         fields,
         options,
@@ -5744,6 +6771,7 @@ class MainBot<T extends IMainBot> {
             isDeleted: { $ne: true },
             botId: { $ne: `${this.botId}` },
             paperContext: paperContext ? { $eq: true } : { $ne: true },
+            ...(strategy ? { strategy } : {}),
           },
           fields,
           options,
@@ -6386,6 +7414,7 @@ class MainBot<T extends IMainBot> {
         : await this.exchange.getOrder({
             symbol,
             newClientOrderId: id,
+            since: placementTimeHint(this.getOrderFromMap(id)),
           })
       if (!result.data) {
         this.endMethod(_id)
@@ -6425,6 +7454,76 @@ class MainBot<T extends IMainBot> {
       return result
     }
   }
+  /**
+   * Set the status an order the venue will no longer describe is written off
+   * with, after asking the venue's own fill history first. Spec 270.
+   *
+   * Kraken Futures forgets an order once it leaves the events page, so a sell
+   * that filled while the user stream was down is answered "not found" and
+   * was written off as CANCELED with nothing executed: the units it sold
+   * stayed in the deal and its proceeds were never booked. The account fills
+   * carry our client order id, so they say exactly what executed. Read back
+   * until the page reaches the order's placement, at most
+   * {@link writeOffFillPages} pages.
+   *
+   * Mutates `order` (status, executed size, quote) and returns true when the
+   * write-off may go ahead. Returns false — keep the row, change nothing —
+   * when the fills could not be read for a reason that may pass; the next
+   * reconcile asks again. Other venues are written off exactly as before.
+   */
+  protected async settleWriteOffFromVenueFills(order: Order): Promise<boolean> {
+    if (this.data?.exchange !== ExchangeEnum.krakenUsdm || !this.exchange) {
+      order.status = writeOffStatus(order)
+      return true
+    }
+    const placedAt = Math.min(
+      ...[order.transactTime, order.updateTime].filter(
+        (t): t is number => !!t && t > 0,
+      ),
+      Number.MAX_SAFE_INTEGER,
+    )
+    const fills: AccountFill[] = []
+    let before: number | undefined
+    for (let page = 0; page < writeOffFillPages; page++) {
+      const res = await this.exchange.getAccountFills(before)
+      if (res.status !== StatusEnum.ok) {
+        if (fillsRefusalIsPermanent(res.reason)) {
+          this.handleWarn(
+            `Order ${order.clientOrderId}: fill history refused (${res.reason}) — writing it off without it`,
+          )
+          break
+        }
+        this.handleWarn(
+          `Order ${order.clientOrderId}: fill history unreadable (${res.reason}) — keeping it for the next check instead of writing it off`,
+        )
+        return false
+      }
+      const pageFills = res.data ?? []
+      if (!pageFills.length) break
+      fills.push(...pageFills)
+      const oldest = Math.min(...pageFills.map((f) => +f.timestamp || 0))
+      if (!(oldest > 0) || oldest <= placedAt || oldest === before) break
+      before = oldest
+    }
+    const settled = settleFromVenueFills(order, fills)
+    if (!settled) {
+      order.status = writeOffStatus(order)
+      return true
+    }
+    this.handleLog(
+      `Order ${order.clientOrderId} is gone from ${this.data.exchange} but its fill history shows ${settled.executedQty} of ${order.origQty} executed — ${settled.status}, not written off as unfilled`,
+    )
+    order.status = settled.status
+    order.executedQty = `${settled.executedQty}`
+    if (settled.quote > 0) {
+      order.cummulativeQuoteQty = `${settled.quote}`
+    }
+    if (settled.lastFillAt > 0) {
+      order.updateTime = settled.lastFillAt
+    }
+    return true
+  }
+
   /**
    * Update order information previously return as 'unknown order' error <br />
    *
@@ -6534,7 +7633,7 @@ class MainBot<T extends IMainBot> {
         const get = this.getOrderFromMap(id)
         let find = get && get.status === 'NEW' ? get : undefined
         if (find && this.orders) {
-          find.status = writeOffStatus(find)
+          if (!(await this.settleWriteOffFromVenueFills(find))) return null
           this.handleLog(
             `Order not found after ${lookups} lookup(s), order ${id} status set to ${find.status}`,
           )
@@ -6547,7 +7646,7 @@ class MainBot<T extends IMainBot> {
           find = (await this.ordersDb.readData({ clientOrderId: id })).data
             ?.result
           if (find) {
-            find.status = writeOffStatus(find)
+            if (!(await this.settleWriteOffFromVenueFills(find))) return null
             this.handleLog(
               `Order found in DB in handle unknow order ${id} set to ${find.status}`,
             )
@@ -6597,6 +7696,7 @@ class MainBot<T extends IMainBot> {
           : await this.exchange.getOrder({
               symbol,
               newClientOrderId: id,
+              since: placementTimeHint(local),
             })
       if (request.status === StatusEnum.notok) {
         this.handleLog(
@@ -6678,6 +7778,42 @@ class MainBot<T extends IMainBot> {
               `Order ${origId} venue reports ${request.data.status} ${venueQty}, keeping merged remainder ${find.executedQty} FILLED`,
             )
             return find
+          }
+        }
+        if (
+          find &&
+          this.data.exchange === ExchangeEnum.krakenUsdm &&
+          fillsAnswerIsPartialCancel(request.data, find.origQty)
+        ) {
+          // Answered from the account fills alone (the order aged out of
+          // Kraken's events page): it is gone from the venue having executed
+          // less than its size, so it was cancelled part-filled. Spec 270 §3.3.
+          this.handleLog(
+            `Order ${origId} venue fills show ${request.data.executedQty} of ${find.origQty} executed — part-filled cancel`,
+          )
+          request.data.status = 'CANCELED'
+        }
+        if (find && find.status !== request.data.status) {
+          // The venue's REST read can lag its own user stream: a grid exit the
+          // stream reported FILLED was answered PARTIALLY_FILLED a moment later
+          // during the deal-close cancel, and copying that over the row took the
+          // fill out of the deal's ledger. Only moves forward are applied.
+          // Spec `250`.
+          const venueRaw = +request.data.executedQty
+          const venueQty =
+            Number.isFinite(venueRaw) && venueRaw > 0
+              ? +(await this.convertOrderExecutedQty(request.data))
+              : 0
+          if (
+            venueAnswerRegressesRow(find, {
+              status: request.data.status,
+              executedQty: venueQty,
+            })
+          ) {
+            this.handleLog(
+              `Order ${origId} venue reports ${request.data.status} ${venueQty}, keeping ${find.status} ${find.executedQty}`,
+            )
+            return find.status === 'FILLED' ? find : null
           }
         }
         if (find) {
@@ -6973,7 +8109,7 @@ class MainBot<T extends IMainBot> {
         ExchangeEnum.binanceCoinm,
         ExchangeEnum.binanceUS,
       ].includes(find.exchange) &&
-        find.type === 'MARKET') ||
+        tradedAsTaker(find)) ||
         [
           ExchangeEnum.bitget,
           ExchangeEnum.bitgetCoinm,
@@ -7740,7 +8876,11 @@ class MainBot<T extends IMainBot> {
       expired: boolean,
     ) => Promise<void>,
     onNew?: (order: Order, updateTime: number) => Promise<void>,
-    onLiquidation?: (order: Order, updateTime: number) => Promise<void>,
+    onLiquidation?: (
+    order: Order,
+    updateTime: number,
+    venueQty?: number,
+  ) => Promise<void>,
   ): Promise<void> {
     if (!this.lockProcessQueueMethod && this.orderQueue.length === 0) {
       this.lockProcessQueueMethod = true
@@ -7782,6 +8922,13 @@ class MainBot<T extends IMainBot> {
           status: msg.orderStatus,
           qty: base,
         })
+        // Spec 286 §4.3: the stored row of an order already held FILLED with
+        // no fee takes a late report's fee; read before the merge below.
+        const heldBefore = this.getOrderFromMap(orderId)
+        const lateFee =
+          heldBefore?.status === 'FILLED' && !hasObservedFee(heldBefore)
+            ? lateFillFeeFields(msg)
+            : null
         let order = await this.convertExecutionReportToOrder(msg, true)
         if (!order) {
           this.handleDebug(`${orderId} not found in orders and in DB`)
@@ -7803,7 +8950,9 @@ class MainBot<T extends IMainBot> {
             ),
           )
           this.lockProcessQueueMethod = false
-          onLiquidation(order, msg.eventTime)
+          // The row keeps `executedQty: '0'` (spec `040` §4.3); what the chunk
+          // executed is passed alongside for spec `279`.
+          onLiquidation(order, msg.eventTime, base)
           return next()
         }
         if (
@@ -7837,6 +8986,9 @@ class MainBot<T extends IMainBot> {
         order = await this.fillPartiallyFilledOrder(order)
         const newExecutedQty = +order.executedQty
         this.updateOrderOnDb(order, origExecutedQty < newExecutedQty)
+        if (lateFee && order.status === 'FILLED') {
+          void this.recordLateFillFee(order.clientOrderId, lateFee)
+        }
         if (this.needToSendOrder(order)) {
           this.emit('bot update', order)
         }
@@ -7872,6 +9024,18 @@ class MainBot<T extends IMainBot> {
           onCanceled
         ) {
           await onCanceled(order, order.updateTime, order.status === 'EXPIRED')
+        }
+        if (order.status === 'CANCELED') {
+          this.noteVenueCancel(order)
+        }
+      } else {
+        const held = this.getOrderFromMap(orderId)
+        if (
+          held?.status === 'FILLED' &&
+          !hasObservedFee(held) &&
+          lateFillFeeFields(msg)
+        ) {
+          this.logLateFeeDrop(orderId, 'already processed')
         }
       }
       next()
@@ -8111,6 +9275,55 @@ class MainBot<T extends IMainBot> {
   }
 
   /**
+   * Let go of a non-opening order (a grid level, a safety order) the
+   * Quantitative Rules retry has given up on, and keep its LEVEL for later.
+   *
+   * The two pre-send paths skip an order that `sendOrderToExchange` has
+   * already put in `this.orders` and written to the DB as `NEW` / `'-1'`. Left
+   * there, the engine believes the level is resting: the grid never places it
+   * again, and the row stays an open order the venue has never heard of until
+   * a restart writes it off. So the untouched placeholder is taken back, as
+   * every other locally served refusal does (`deleteOrderFromDb` matches only
+   * that shape, so an order the venue did see keeps its record).
+   *
+   * The level itself is handed to the engine's own place-again queue
+   * ({@link MainBot#holdRefusedForRetry}), which only takes the order types
+   * the engine re-places (grid levels, combo grid levels, DCA safety orders;
+   * never an add-funds order). That pass is not scheduled before the cooldown
+   * is over, and it re-enters `sendOrderToExchange`, whose pre-send gate still
+   * refuses to reach the venue while the restriction holds.
+   */
+  private async retireQuantRulesAbandonedOrder(
+    order: Order,
+    why: string,
+    cooldown: { until: number | null },
+  ): Promise<void> {
+    const held = this.orders?.get(order.clientOrderId)
+    if (
+      held &&
+      held.status === 'NEW' &&
+      `${held.orderId ?? ''}` === noExchangeOrderId
+    ) {
+      this.deleteOrder(order.clientOrderId)
+      await this.deleteOrderFromDb(order.clientOrderId)
+    }
+    const spell = this.holdRefusedForRetry(
+      order,
+      `Binance Quantitative Rules retry given up (${why})`,
+    )
+    if (!spell) {
+      return
+    }
+    const afterCooldown =
+      Math.max(0, (cooldown.until ?? 0) - Date.now()) +
+      QUANT_RULES_RETRY_BACKOFF_MS +
+      Math.floor(Math.random() * QUANT_RULES_RETRY_JITTER_MS)
+    if (afterCooldown > spell.delay) {
+      this.scheduleMarketClosedRetry(this.botId, afterCooldown)
+    }
+  }
+
+  /**
    * Decide whether a refused order may be re-sent, and if so when.
    *
    * Split out of {@link scheduleQuantRulesRetry} so the decision can consult
@@ -8153,6 +9366,8 @@ class MainBot<T extends IMainBot> {
       // retry it, and it never reached the venue.
       if (isDealStart) {
         await this.releaseBlockedDeal(order)
+      } else {
+        await this.retireQuantRulesAbandonedOrder(order, why, cooldown)
       }
     }
 
@@ -8325,6 +9540,33 @@ class MainBot<T extends IMainBot> {
         return
       }
       if (!this.ordersKeys.has(clientOrderId) && !msg.liquidation) {
+        // Spec 286 §4.2: a fee-bearing FILLED report for an order this bot
+        // already booked and let go of (a take-profit whose fill closed the
+        // deal; SharedStream's retired route delivers it). The fill is booked,
+        // so only the fee is recorded — no queue, no fill handling, no desync
+        // warning. Any other stored state falls through to today's handling.
+        const lateFee = lateFillFeeFields(msg)
+        if (lateFee) {
+          const stored = await this.ordersDb
+            .readData({ clientOrderId, botId: this.botId, userId: this.userId })
+            .catch(() => null)
+          const row =
+            stored?.status === StatusEnum.ok ? stored.data?.result : null
+          if (row?.status === 'FILLED') {
+            if (!hasObservedFee(row)) {
+              await this.recordLateFillFee(clientOrderId, lateFee)
+            } else {
+              this.logLateFeeDrop(clientOrderId, this.guardRefusedReason(row))
+            }
+            return
+          }
+          // Spec 286 §4.7. NEW here is the answer's FILLED write not landed
+          // yet (`updateOrderOnDb` is not awaited).
+          this.logLateFeeDrop(
+            clientOrderId,
+            row ? `stored row not FILLED (${row.status})` : 'no stored row',
+          )
+        }
         // Reaching here means SharedStream's `ordersToBotMap` says this order is
         // ours while our own book does not — it routed the event to this bot
         // specifically, it is not a broadcast. For NEW/CANCELED that is
@@ -8420,6 +9662,9 @@ class MainBot<T extends IMainBot> {
               : 'wont be processed in bot'
           }`,
         )
+      }
+      if (!find && !liquidation && lateFillFeeFields(msg)) {
+        this.logLateFeeDrop(clientOrderId, 'tracked but not held')
       }
       if (find || liquidation) {
         const tmp = [...this.orderQueue]
@@ -8671,6 +9916,14 @@ class MainBot<T extends IMainBot> {
    */
 
   restoreFromRangeOrError() {
+    // Spec 246 §4.6: `error` is soft and every clean tick restores it, which
+    // hid a deal whose grid orders could not be placed for days (the error
+    // was raised, then cleared seconds later). While such an order is
+    // outstanding on an open deal the condition is live: keep the error. The
+    // bot keeps trading in `error`, as it does for every other soft error.
+    if (this.data?.status === BotStatusEnum.error && this.hasStuckGridOrder()) {
+      return
+    }
     if (this.data && this.data.status !== BotStatusEnum.closed) {
       if (
         this.data.previousStatus &&
@@ -9101,6 +10354,100 @@ class MainBot<T extends IMainBot> {
     batcher.dispose()
   }
 
+  private stuckGridKey(order: Order): string | null {
+    if (order.typeOrder !== TypeOrderEnum.dealGrid || !order.dealId) {
+      return null
+    }
+    return `${order.dealId}|${order.side}|${+(order.origPrice || order.price)}`
+  }
+
+  /** Spec 246 §4.6: record a grid order that could not be placed. */
+  protected markGridOrderStuck(order: Order) {
+    const key = this.stuckGridKey(order)
+    if (key) {
+      ;(this.stuckGridOrders ??= new Map()).set(key, Date.now())
+    }
+  }
+
+  /** Spec 246 §4.6: the grid order made it onto the book. */
+  protected clearGridOrderStuck(order: Order) {
+    const key = this.stuckGridKey(order)
+    if (key) {
+      this.stuckGridOrders?.delete(key)
+    }
+  }
+
+  /** Whether a deal is still open; bot types without deals answer true. */
+  isDealStillOpen(_dealId: string): boolean {
+    return true
+  }
+
+  /** Spec 246 §4.6: an open deal still has a grid order nothing can place. */
+  protected hasStuckGridOrder(): boolean {
+    if (!this.stuckGridOrders?.size) {
+      return false
+    }
+    for (const key of [...this.stuckGridOrders.keys()]) {
+      if (!this.isDealStillOpen(key.split('|')[0])) {
+        this.stuckGridOrders.delete(key)
+      }
+    }
+    return this.stuckGridOrders.size > 0
+  }
+
+  /**
+   * A combo grid order the venue refused on price even after it was re-sent
+   * at the venue's band edge or the market (see `priceBandReprice.ts`). The
+   * engine cannot place it, so the deal's grid is stuck at that level: raise
+   * it as a bot error under its own subType instead of the silent,
+   * non-erroring `Order price` class it would otherwise land in.
+   */
+  protected async reportUnplaceableGridOrder(
+    order: Order,
+    reason: string | null | undefined,
+  ) {
+    const safety = order.typeOrder === TypeOrderEnum.dealRegular
+    const takeProfit = order.typeOrder === TypeOrderEnum.dealTP
+    if (!safety && !takeProfit) {
+      this.markGridOrderStuck(order)
+    }
+    const side = order.side === 'BUY' ? 'buy' : 'sell'
+    const message = takeProfit
+      ? `Take profit ${order.clientOrderId} cannot be placed: ${side} at take-profit price ${order.origPrice} was refused by the exchange on price even after re-pricing to the market (${order.price}). The deal has no take profit on the exchange; close it manually if needed. Exchange reason: ${reason ?? 'unknown'}`
+      : `${safety ? 'DCA order' : 'Grid order'} ${order.clientOrderId} cannot be placed: ${side} at ${safety ? 'DCA' : 'grid'} level ${order.origPrice} was refused by the exchange on price even after re-pricing to ${order.price}. Exchange reason: ${reason ?? 'unknown'}`
+    this.botEventDb
+      .createData({
+        userId: this.userId,
+        botId: this.botId,
+        event: 'Order error',
+        botType: this.botType,
+        description: `Error: ${message}`,
+        paperContext: !!this.data?.paperContext,
+        type: MessageTypeEnum.error,
+        deal: order.dealId,
+        symbol: order.symbol,
+      })
+      .then((res) => {
+        if (res.status === StatusEnum.ok) {
+          const update = { showErrorWarning: MessageTypeEnum.error }
+          this.updateData(update)
+          this.emit('bot settings update', update)
+        }
+      })
+    await this.processError(
+      this.botId,
+      unplaceableGridOrderSubType,
+      false,
+      true,
+      true,
+      message,
+      new Date().getTime(),
+      undefined,
+      false,
+      order.symbol,
+    )
+  }
+
   /**
    * Send order to exchange
    */
@@ -9141,6 +10488,7 @@ class MainBot<T extends IMainBot> {
       )
     } finally {
       slot.placement?.settle()
+      this.heldFundsSendSettled(order)
     }
   }
 
@@ -9564,6 +10912,24 @@ class MainBot<T extends IMainBot> {
             }
           }
         }
+        // Core spec 261 §3.3. Funds a sibling deal holds that the venue does
+        // not lock (a spot hedge's long leg's coins): refused here as not
+        // enough balance, before the venue would accept it and spend them.
+        // Unlike the cooldown above this IS a refusal on the merits, so the
+        // not-enough-balance accounting below (size memory, backoff window)
+        // treats it like the venue's; only the row clean-up and the venue
+        // retries know it never left this process.
+        let heldFundsShortCircuit = false
+        if (!request) {
+          const refusal = await this.refuseSpendingHeldFunds(order)
+          if (refusal) {
+            heldFundsShortCircuit = true
+            this.handleLog(
+              `Order ${order.clientOrderId} not sent: ${refusal}`,
+            )
+            request = { status: StatusEnum.notok, reason: refusal, data: null }
+          }
+        }
         // Binance Futures Quantitative Rules (-4400) pre-send gate. Only for
         // real Binance USD-M/COIN-M futures, and only for orders that would
         // OPEN/INCREASE exposure (reduceOnly orders + cancels still work under
@@ -9713,6 +11079,80 @@ class MainBot<T extends IMainBot> {
               status: StatusEnum.notok,
               reason: cooldown.reason,
               data: null,
+            }
+          }
+        }
+        // Spec 264. The venue's price band for this pair is already known
+        // (learned from its own refusal, spec 258) and this order is still
+        // outside it: hold it by level and do not ask the venue, which would
+        // only refuse it again. A bot reload rebuilds every level that is not
+        // resting, and used to re-send all of them on each one.
+        let outOfBandShortCircuit = false
+        // Set when a safety order is held past its deal ladder (spec 294): the
+        // market it was held at.
+        let heldPastLadderAt: number | undefined
+        if (
+          !request &&
+          `${requestData.type}`.toUpperCase() === 'LIMIT' &&
+          this.data?.exchange &&
+          this.holdsOutOfBand(order)
+        ) {
+          const band = await VenuePriceBand.get(
+            this.data.exchange,
+            order.symbol,
+            order.side,
+          )
+          if (band) {
+            const market = await this.getLatestPrice(order.symbol)
+            const at = Number(order.origPrice) || Number(order.price)
+            if (
+              holdOutsideKnownBand(order.side, at, market, band) &&
+              this.holdOutOfBand(order, band, market)
+            ) {
+              outOfBandShortCircuit = true
+              request = {
+                status: StatusEnum.notok,
+                reason: heldOutOfBandReason(
+                  order.side,
+                  at,
+                  market,
+                  band,
+                  this.data.exchange,
+                ),
+                data: null,
+              }
+            }
+          }
+        }
+        // Spec 294. A safety level held past its deal's ladder, or after its
+        // re-price was refused below the minimum value: served from the hold
+        // while that still holds, without asking the venue again.
+        if (
+          !request &&
+          `${requestData.type}`.toUpperCase() === 'LIMIT' &&
+          order.typeOrder === TypeOrderEnum.dealRegular &&
+          this.pastLadderHeld?.size
+        ) {
+          const key = marketClosedLevelKey(order)
+          const held = this.pastLadderHeld.get(key)
+          if (held) {
+            const market = await this.getLatestPrice(order.symbol)
+            if (this.stillHeldPastLadder(order, held.kind, market)) {
+              outOfBandShortCircuit = true
+              request = {
+                status: StatusEnum.notok,
+                reason: heldPastLadderReason(
+                  order.side,
+                  Number(order.origPrice) || Number(order.price),
+                  market,
+                ),
+                data: null,
+              }
+            } else {
+              this.pastLadderHeld.delete(key)
+              this.handleLog(
+                `Order ${order.clientOrderId} ${order.side} ${order.origPrice}: ${order.symbol} at ${market}, no longer held past the deal ladder`,
+              )
             }
           }
         }
@@ -10049,6 +11489,77 @@ class MainBot<T extends IMainBot> {
               }
             }
           }
+          // A combo grid order the market has already passed, refused by a
+          // venue limit-price band. Re-send it once where the venue will take
+          // it; the grid level stays on `origPrice`, so the fill books like any
+          // limit that crossed the book on arrival (spec 243). If the re-priced
+          // order is refused on price again, nothing will place it: that is
+          // raised as an error rather than left to the silent, non-erroring
+          // `Order price` class. See `priceBandReprice.ts`. A DCA / combo
+          // safety order the price ran through is re-sent the same way: its
+          // level stays on `origPrice`, so the ladder still knows it (spec 248).
+          // A deal's take profit the market ran through likewise (spec 254):
+          // `origPrice` keeps the take-profit price, which is what
+          // `isOrderExistInDeal` matches a resting take profit on.
+          if (
+            !outOfBandShortCircuit &&
+            repricesOnPriceBand(order) &&
+            isPriceBandRefusal(
+              request.reason,
+              this.getErrorSubType(`${request.reason ?? ''}`) === orderPrice,
+            )
+          ) {
+            if (this.priceBandRepriced?.has(order.clientOrderId)) {
+              this.priceBandRepriced.delete(order.clientOrderId)
+              await this.reportUnplaceableGridOrder(order, request.reason)
+            } else {
+              const market = await this.getLatestPrice(order.symbol)
+              // Spec 294 §1.1: a market past the deal's whole ladder is not a
+              // price to move a safety level to. Held, and told once.
+              if (this.isBeyondDealLadder(order, market)) {
+                await this.holdPastLadder(order, 'beyondLadder', market)
+                heldPastLadderAt = market
+              }
+              const target = heldPastLadderAt !== undefined ? null : priceBandRepriceTarget({
+                side: order.side === 'BUY' ? 'BUY' : 'SELL',
+                price: +order.price,
+                market,
+                reason: `${request.reason ?? ''}`,
+              })
+              const repriced =
+                target !== null
+                  ? this.math.round(target, ed?.priceAssetPrecision)
+                  : null
+              if (
+                repriced !== null &&
+                repriced > 0 &&
+                `${repriced}` !== order.price
+              ) {
+                this.handleLog(
+                  `Order ${order.clientOrderId} ${order.side} ${order.price} refused on price band, market ${market}. Re-send at ${repriced}, ${order.typeOrder === TypeOrderEnum.dealRegular ? 'DCA' : order.typeOrder === TypeOrderEnum.dealTP ? 'take-profit' : 'grid'} level ${order.origPrice} kept`,
+                )
+                ;(this.priceBandRepriced ??= new Set()).add(order.clientOrderId)
+                order.price = `${repriced}`
+                this.endMethod(_id)
+                return this.sendOrderToExchange(order, returnError, count)
+              }
+            }
+          }
+          // Spec 294 §1.3: a safety order already moved to the market and
+          // refused there as below the venue's minimum value. Re-sent at the
+          // market by every later cycle it is refused the same way, so it is
+          // held by level and told once instead.
+          if (
+            !outOfBandShortCircuit &&
+            order.typeOrder === TypeOrderEnum.dealRegular &&
+            this.priceBandRepriced?.has(order.clientOrderId) &&
+            isBelowMinNotionalRefusal(request.reason)
+          ) {
+            this.priceBandRepriced.delete(order.clientOrderId)
+            const market = await this.getLatestPrice(order.symbol)
+            await this.holdPastLadder(order, 'notional', market)
+            heldPastLadderAt = market
+          }
           // The QUANTITY twin of the tick-size branch above, and it exists for
           // the same reason with one extra twist: the cached filter is not
           // merely stale, it can be the WRONG VENUE's filter. `pairs` holds one
@@ -10278,6 +11789,7 @@ class MainBot<T extends IMainBot> {
             // transient balance lag this retry waits out; re-asking would only
             // replay the same cached answer.
             !notEnoughBalanceShortCircuit &&
+            !heldFundsShortCircuit &&
             request.reason.toLowerCase().indexOf('balance') !== -1 &&
             !order.clientOrderId.includes('D-SR')
           ) {
@@ -10370,6 +11882,7 @@ class MainBot<T extends IMainBot> {
             !authShortCircuit &&
             !riskTierShortCircuit &&
             !gridReduceOnlyShortCircuit &&
+            !outOfBandShortCircuit &&
             (isAmbiguousOrderFailure(request.reason) ||
               isPlacementReadBackMiss(request.reason))
           ) {
@@ -10404,6 +11917,8 @@ class MainBot<T extends IMainBot> {
           const tracked = this.orders && this.orders.size > 0
           const servedLocally =
             notEnoughBalanceShortCircuit ||
+            heldFundsShortCircuit ||
+            outOfBandShortCircuit ||
             complianceShortCircuit ||
             authShortCircuit ||
             riskTierShortCircuit ||
@@ -10451,6 +11966,9 @@ class MainBot<T extends IMainBot> {
               // under the same id, which would land on this CANCELED row and
               // leave the accepted order untracked. Spec 221.
               this.noteWrittenOffClientOrderId(order.clientOrderId)
+              const refusalSubType = this.getErrorSubType(
+                `${request.reason ?? ''}`,
+              )
               // Record WHY, so a written-off safety order the platform should
               // have retried can be told apart from one the user's balance or
               // keys refused (sentinel `deals.safety-order-written-off`).
@@ -10459,12 +11977,40 @@ class MainBot<T extends IMainBot> {
                 status: 'CANCELED',
                 refusal: {
                   reason: `${request.reason ?? ''}`.slice(0, 300),
-                  subType: this.getErrorSubType(`${request.reason ?? ''}`),
+                  subType: refusalSubType,
                   at: Date.now(),
                 },
               })
+              // The market for the pair is closed: written off under this
+              // id, but kept by level and placed again later. Spec 248.
+              if (refusalSubType === marketClosed) {
+                this.noteMarketClosedRefusal(order)
+              } else if (
+                refusalSubType === orderPrice ||
+                isPriceBandRefusal(request.reason, false)
+              ) {
+                // Too far ahead of the price: kept and placed once a tick
+                // brings it within range. Spec 250. Binance's band refusal
+                // classifies as `Order params`; matched by its filter name.
+                this.noteOutOfBandRefusal(
+                  order,
+                  `${request.reason ?? ''}`,
+                ).catch(() => undefined)
+              }
             } else {
               await this.deleteOrderFromDb(order.clientOrderId)
+            }
+            // A safety order refused for insufficient balance, by the venue or
+            // by the local cooldown standing in for it: kept by level and
+            // placed again on a back-off, until the venue takes it or 24 h
+            // have passed. Spec 271.
+            if (
+              (!servedLocally ||
+                notEnoughBalanceShortCircuit ||
+                heldFundsShortCircuit) &&
+              this.isErrorNotEnoughBalance(`${request.reason ?? ''}`)
+            ) {
+              this.noteBalanceRefusal(order)
             }
           }
           // Every other venue refusal lands here — min-notional, price band,
@@ -10475,9 +12021,22 @@ class MainBot<T extends IMainBot> {
           await this.markDealStartBlocked(order, request.reason)
           if (returnError) {
             this.endMethod(_id)
-            return request.reason
+            // A level held past the ladder is waiting, not refused (spec 294).
+            return heldPastLadderAt !== undefined
+              ? heldPastLadderReason(
+                  order.side,
+                  Number(order.origPrice) || Number(order.price),
+                  heldPastLadderAt,
+                )
+              : request.reason
           }
           const setError = this.needToSendOrder(order)
+          // Spec 313: a reduce-only close refused because the position is
+          // already flat is the close finishing, not an error.
+          const flatCloseShortCircuit = await this.closeRefusedOnFlatPosition(
+            order,
+            `${request.reason ?? ''}`,
+          )
           // A rejection this process served from its own cooldown is not news:
           // the venue never saw the order. Reporting it per order is what made
           // the symptom a LOG storm as well as a venue storm — `processError`
@@ -10491,7 +12050,10 @@ class MainBot<T extends IMainBot> {
           if (
             !authShortCircuit &&
             !riskTierShortCircuit &&
-            !gridReduceOnlyShortCircuit
+            !gridReduceOnlyShortCircuit &&
+            !outOfBandShortCircuit &&
+            !flatCloseShortCircuit &&
+            heldPastLadderAt === undefined
           ) {
             this.handleOrderErrors(
               request.reason,
@@ -10504,6 +12066,9 @@ class MainBot<T extends IMainBot> {
           }
         }
         if (request.status === StatusEnum.ok) {
+          this.priceBandRepriced?.delete(order.clientOrderId)
+          this.clearGridOrderStuck(order)
+          this.dropHeldTakeProfits(order)
           processedOrder = request.data
           // The answer is about the order this request named, whatever client
           // id it echoes. Kraken spot's placement read-back can fall back to a
@@ -10567,13 +12132,15 @@ class MainBot<T extends IMainBot> {
           processedOrder.executedQty =
             await this.convertOrderExecutedQty(processedOrder)
         }
-        const orderType = placedOrderType(
+        // How it traded decides the price; the type we sent is what we store.
+        // Spec 243.
+        const placed = placedOrderRecord(
           processedOrder,
           { type: requestData.type, origPrice: order.origPrice },
           (value) => this.math.round(value, ed?.priceAssetPrecision),
         )
         let price =
-          orderType === OrderTypeEnum.limit
+          placed.pricedFromFills === false
             ? ord.price
             : processedOrder.cummulativeQuoteQty &&
                 processedOrder.cummulativeQuoteQty !== '0' &&
@@ -10618,7 +12185,7 @@ class MainBot<T extends IMainBot> {
         // volunteer before inventing one.
         if (
           (isNaN(parseFloat(price)) || price === '0') &&
-          orderType === OrderTypeEnum.market &&
+          placed.pricedFromFills &&
           +processedOrder.executedQty > 0
         ) {
           const fetched = await this.getOrder(
@@ -10709,7 +12276,8 @@ class MainBot<T extends IMainBot> {
               new Date().getTime(),
           ),
           transactTime: processedOrder.transactTime || ord.transactTime,
-          type: orderType,
+          type: placed.type,
+          ...(placed.filledOnArrival && { filledOnArrival: true }),
           price,
           origQty: order.origQty,
         }
@@ -11454,6 +13022,82 @@ class MainBot<T extends IMainBot> {
     }
   }
 
+  /**
+   * Record the fee a late FILLED stream report states for an order whose fill
+   * is already booked (spec 286 §4.4). One `$set` of the fee fields only,
+   * guarded so it lands only on this bot's FILLED row that holds no fee yet:
+   * idempotent, never overwrites a fee, never touches status, quantities or
+   * `updateTime` (the partial `latestOrders_filled` index entry stays put).
+   * `updateOrderOnDb` cannot carry it — its status guard refuses FILLED rows.
+   * A failure is logged and changes nothing else.
+   */
+  /** A fee-bearing FILLED report whose fee is not saved (spec 286 §4.7). */
+  logLateFeeDrop(clientOrderId: string, reason: string) {
+    this.handleLog(`LATE-FEE-DROP ${clientOrderId} ${reason}`)
+  }
+
+  guardRefusedReason(row?: Pick<Order, 'feePaid' | 'feeBreakdown'> | null) {
+    return `guard refused (feePaid=${row?.feePaid ?? ''}, feeBreakdown=${JSON.stringify(
+      row?.feeBreakdown ?? [],
+    )})`
+  }
+
+  async recordLateFillFee(
+    clientOrderId: string,
+    fields: NonNullable<ReturnType<typeof lateFillFeeFields>>,
+  ): Promise<void> {
+    try {
+      const res = await this.ordersDb.updateData(
+        {
+          clientOrderId,
+          botId: this.botId,
+          status: 'FILLED',
+          feePaid: { $in: [null, ''] },
+          'feeBreakdown.0': { $exists: false },
+        },
+        { $set: { ...fields } },
+        // returnDoc: the matched row (or null when the guard refused it), so
+        // the "saved" line below is only logged for a write that landed.
+        true,
+      )
+      if (res?.status === StatusEnum.notok) {
+        this.handleWarn(
+          `Order ${clientOrderId} late fee not saved: ${res.reason}`,
+        )
+        return
+      }
+      if (!res?.data) {
+        const stored = await this.ordersDb
+          .readData({ clientOrderId, botId: this.botId })
+          .catch(() => null)
+        const row =
+          stored?.status === StatusEnum.ok ? stored.data?.result : null
+        this.logLateFeeDrop(
+          clientOrderId,
+          !row
+            ? 'no stored row'
+            : row.status !== 'FILLED'
+              ? `stored row not FILLED (${row.status})`
+              : this.guardRefusedReason(row),
+        )
+        return
+      }
+      this.handleLog(
+        `Order ${clientOrderId} late fee saved: ${
+          fields.feePaid ?? ''
+        } ${fields.feeAsset ?? ''}${
+          fields.feeBreakdown?.length
+            ? ` ${fields.feeBreakdown
+                .map((f) => `${f.amount} ${f.asset}`)
+                .join(', ')}`
+            : ''
+        }`,
+      )
+    } catch (e) {
+      this.handleWarn(`Order ${clientOrderId} late fee not saved: ${e}`)
+    }
+  }
+
   async saveOrderToDb(order: Order) {
     await this.ordersDb
       .createData({
@@ -11714,6 +13358,25 @@ class MainBot<T extends IMainBot> {
       return held
     }
     return { asset, free: pooled, locked: held?.locked ?? 0 }
+  }
+
+  /**
+   * Core spec 261 §3.3: a reason (classified as not enough balance) when this
+   * order would spend funds the venue reports free but another deal of the
+   * same bot holds; `null` sends it. Nothing is held outside DCA hedge legs.
+   */
+  protected async refuseSpendingHeldFunds(
+    _order: Order,
+  ): Promise<string | null> {
+    return null
+  }
+
+  /**
+   * Core spec 261 §3.7: this order's send has ended (sent, refused or thrown),
+   * so a live balance read from now on reflects whatever the venue did with it.
+   */
+  protected heldFundsSendSettled(_order: Order): void {
+    return
   }
 
   /**

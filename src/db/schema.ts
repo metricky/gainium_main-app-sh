@@ -42,6 +42,7 @@ import type {
   BotProfitChartSchema,
   BotStatsSeries,
   UserProfitByHour,
+  FxRateDaySchema,
   MigrationSchema,
   HedgeBotSchema,
   GlobalVariablesSchema,
@@ -199,6 +200,23 @@ const CreatedUpdated = {
   },
   updated: { type: Date, default: Date.now },
 }
+
+/** `OrderExecution` (core/types.ts) — how an order is executed. */
+const orderExecutionSchema = new Schema(
+  {
+    mode: { type: String, enum: ['market', 'limit', 'chase', 'split'] },
+    repriceSec: Number,
+    maxChasePerc: Number,
+    timeoutSec: Number,
+    slices: Number,
+    pace: { type: String, enum: ['iceberg', 'twap'] },
+    sliceIntervalSec: Number,
+    sliceMode: { type: String, enum: ['market', 'chase', 'limit'] },
+    floorPerc: Number,
+    onFloor: { type: String, enum: ['pause', 'market'] },
+  },
+  { _id: false },
+)
 
 const favoritePairsSchema: Schema<FavoritePairsSchema> = new Schema({
   userId: RequiredString,
@@ -765,6 +783,8 @@ const botSettings = new Schema({
 const botSchema: Schema<BotSchema> = new Schema({
   ...botCommon,
   flags: [String],
+  // Out-of-band profit corrections already added to `profit` (spec 284).
+  profitCorrections: [String],
   feeByAsset: profitByAssets,
   feePaid: {
     base: Number,
@@ -885,6 +905,8 @@ const orderSchema: Schema<OrderSchema> = new Schema({
   refPriceAt: Number,
   sentAt: Number,
   ackAt: Number,
+  // A LIMIT order that traded on placement (spec 243). No default.
+  filledOnArrival: Boolean,
   origQty: RequiredString,
   executedQty: RequiredString,
   cummulativeQuoteQty: String,
@@ -1296,6 +1318,7 @@ const indicatorGroup = new Schema(
     action: { type: String, enum: IndicatorAction },
     section: String,
     join: { type: String, enum: IndicatorsLogicEnum },
+    dcaLevel: String,
   },
   { _id: false },
 )
@@ -1318,6 +1341,8 @@ const indicatorsSettings = new Schema({
     enum: ExchangeIntervals,
   },
   uuid: String,
+  dcaLevel: String,
+  hideOnChart: Boolean,
   signal: {
     type: String,
     enum: TradingviewAnalysisSignalEnum,
@@ -1492,6 +1517,10 @@ const indicatorsSettings = new Schema({
   sqzKCMult: Schema.Types.Mixed,
   sqzSignal: { type: String, enum: SqzSignalEnum },
   sqzMomentum: { type: String, enum: SqzMomentumEnum },
+  obvMaType: { type: String, enum: MAEnum },
+  obvMaLength: Schema.Types.Mixed,
+  cmfLength: Schema.Types.Mixed,
+  chopLength: Schema.Types.Mixed,
   divPivotLeft: Schema.Types.Mixed,
   divPivotRight: Schema.Types.Mixed,
   divRangeLower: Schema.Types.Mixed,
@@ -1613,12 +1642,24 @@ const dcaBotSettings = new Schema({
   useBotController: Boolean,
   stopType: { type: String, enum: CloseDCATypeEnum },
   stopStatus: { type: String, enum: BotStatusEnum },
-  dealCloseCondition: { type: String, enum: CloseConditionEnum },
-  dealCloseConditionSL: { type: String, enum: CloseConditionEnum },
+  dealCloseCondition: {
+    type: String,
+    enum: CloseConditionEnum,
+    default: CloseConditionEnum.tp,
+  },
+  dealCloseConditionSL: {
+    type: String,
+    enum: CloseConditionEnum,
+    default: CloseConditionEnum.tp,
+  },
   useMinTP: Boolean,
   minTp: String,
   closeDealType: { type: String, enum: CloseDCATypeEnum },
   closeOrderType: { type: String, enum: OrderTypeEnum },
+  entryExecution: { type: orderExecutionSchema, default: undefined },
+  dcaExecution: { type: orderExecutionSchema, default: undefined },
+  tpExecution: { type: orderExecutionSchema, default: undefined },
+  slExecution: { type: orderExecutionSchema, default: undefined },
   allowRaiseToExchangeMin: Boolean,
   reduceToAvailableBalance: Boolean,
   reduceToAvailableMinSize: String,
@@ -1829,8 +1870,16 @@ const comboBotSettings = new Schema<ComboBotSettings>({
   useBotController: Boolean,
   stopType: { type: String, enum: CloseDCATypeEnum },
   stopStatus: { type: String, enum: BotStatusEnum },
-  dealCloseCondition: { type: String, enum: CloseConditionEnum },
-  dealCloseConditionSL: { type: String, enum: CloseConditionEnum },
+  dealCloseCondition: {
+    type: String,
+    enum: CloseConditionEnum,
+    default: CloseConditionEnum.tp,
+  },
+  dealCloseConditionSL: {
+    type: String,
+    enum: CloseConditionEnum,
+    default: CloseConditionEnum.tp,
+  },
   useMinTP: Boolean,
   minTp: String,
   closeDealType: { type: String, enum: CloseDCATypeEnum },
@@ -2129,6 +2178,8 @@ const comboBotSchema: Schema<ComboBotSchema> = new Schema({
   ignoreStats: Boolean,
   useAssets: Boolean,
   flags: [String],
+  // Out-of-band profit corrections already added to `profit` (spec 239).
+  profitCorrections: [String],
   action: {
     type: String,
     enum: ActionsEnum,
@@ -2297,6 +2348,8 @@ const dcaDealSchema: Schema<DCADealsSchema> = new Schema({
   trailingClose,
   feeSizingFallback,
   closeTrigger: { type: String, enum: DCACloseTriggerEnum },
+  // Spec 267: base a short close left unsold (see DCADealsSchema.unsoldBase).
+  unsoldBase: Number,
   // Hedge leg start action (spec 044 §8.9): `createDeal` writes it; without
   // it in the schema mongoose dropped it and a hedge DCA leg's deal never
   // reached its funding branch. Same as combo.
@@ -2315,6 +2368,7 @@ const dcaDealSchema: Schema<DCADealsSchema> = new Schema({
   newBalance: Boolean,
   moveSlActivated: Boolean,
   moveSlArmed: Boolean,
+  defaultSlArmed: Boolean,
   initialPrice: Number,
   lastPrice: Number,
   profit: profit,
@@ -2383,6 +2437,7 @@ const dcaDealSchema: Schema<DCADealsSchema> = new Schema({
     minimumDeviation: String,
     orderSize: String,
     changed: Boolean,
+    changedKeys: [String],
     useTp: Boolean,
     useSl: Boolean,
     useDca: Boolean,
@@ -2404,6 +2459,9 @@ const dcaDealSchema: Schema<DCADealsSchema> = new Schema({
     closeDealType: { type: String, enum: CloseDCATypeEnum },
     closeOrderType: { type: String, enum: OrderTypeEnum },
     dcaByMarket: Boolean,
+    dcaExecution: { type: orderExecutionSchema, default: undefined },
+    tpExecution: { type: orderExecutionSchema, default: undefined },
+    slExecution: { type: orderExecutionSchema, default: undefined },
     orderSizeType: { type: String, enum: OrderSizeTypeEnum },
     useMultiSl: Boolean,
     multiSl: [multiTP],
@@ -2434,11 +2492,31 @@ const dcaDealSchema: Schema<DCADealsSchema> = new Schema({
       displacedPrice: Number,
     },
   ],
+  // Spec 264: orders held out of the venue's price band (see core/types.ts).
+  heldOrders: {
+    type: [
+      {
+        _id: false,
+        side: String,
+        price: Number,
+        qty: Number,
+        typeOrder: String,
+        minigridId: String,
+        dcaLevel: Number,
+        band: Number,
+        since: Number,
+      },
+    ],
+    default: undefined,
+  },
   // Spec 233: ladder levels the engine will not place (see core/types.ts).
   missedLevels: {
     type: [{ _id: false, level: Number, price: Number, qty: Number }],
     default: undefined,
   },
+  // Spec 242: split order / limit close in progress (see core/types.ts).
+  executionSplit: { type: Schema.Types.Mixed, default: undefined },
+  closeExecution: { type: Schema.Types.Mixed, default: undefined },
   paperContext: Boolean,
   type: { type: String, enum: DCATypeEnum },
   strategy: {
@@ -2527,6 +2605,7 @@ const comboDealSchema: Schema<ComboDealsSchema> = new Schema({
   trailingClose,
   feeSizingFallback,
   closeTrigger: { type: String, enum: DCACloseTriggerEnum },
+  unsoldBase: Number,
   action: { type: String, enum: ActionsEnum },
   note: String,
   botId: RequiredString,
@@ -2541,6 +2620,7 @@ const comboDealSchema: Schema<ComboDealsSchema> = new Schema({
   newBalance: Boolean,
   moveSlActivated: Boolean,
   moveSlArmed: Boolean,
+  defaultSlArmed: Boolean,
   initialPrice: Number,
   lastPrice: Number,
   profit: profit,
@@ -2607,6 +2687,7 @@ const comboDealSchema: Schema<ComboDealsSchema> = new Schema({
     stepScale: String,
     orderSize: String,
     changed: Boolean,
+    changedKeys: [String],
     useTp: Boolean,
     useSl: Boolean,
     useDca: Boolean,
@@ -2645,6 +2726,23 @@ const comboDealSchema: Schema<ComboDealsSchema> = new Schema({
     comboActiveMinigrids: String,
     useActiveMinigrids: Boolean,
     dcaByMarket: Boolean,
+  },
+  // Spec 264: orders held out of the venue's price band (see core/types.ts).
+  heldOrders: {
+    type: [
+      {
+        _id: false,
+        side: String,
+        price: Number,
+        qty: Number,
+        typeOrder: String,
+        minigridId: String,
+        dcaLevel: Number,
+        band: Number,
+        since: Number,
+      },
+    ],
+    default: undefined,
   },
   gridBreakpoints: [
     {
@@ -3354,6 +3452,15 @@ const userProfitByHour = new Schema<UserProfitByHour>({
   terminal: Boolean,
   paperContext: Boolean,
   exchangeUUID: String,
+  profitFiat: { type: Map, of: Number },
+  profitFiatUsd: { type: Map, of: Number },
+  ...CreatedUpdated,
+})
+
+const fxRateDaySchema = new Schema<FxRateDaySchema>({
+  day: RequiredNumber,
+  rates: { type: Map, of: Number },
+  source: String,
   ...CreatedUpdated,
 })
 
@@ -3529,6 +3636,8 @@ export const registerIndexes = () => {
   quantRulesEventSchema.index({ created: 1 }, { expireAfterSeconds: 7776000 })
 
   userProfitByHour.index({ userId: 1 })
+
+  fxRateDaySchema.index({ day: 1 }, { unique: true })
 
   backtestRequest.index({ userid: 1 })
 
@@ -3900,6 +4009,15 @@ export const registerIndexes = () => {
     { userId: 1, status: 1 },
     { partialFilterExpression: { baseFundingBeta: true } },
   )
+  // Hourly stuck-start sweep (`oldStartDcaDealsFilter`: {status:'start',
+  // createTime:{$lt}, $nor:[…]}) has no userId, so no index above can serve it
+  // and it COLLSCANned the whole collection. Only deals still in `start` are
+  // indexed, so it stays a handful of keys; createTime is write-once and
+  // membership changes once, when a deal leaves `start`.
+  dcaDealSchema.index(
+    { createTime: 1 },
+    { partialFilterExpression: { status: 'start' } },
+  )
 
   favoritePairsSchema.index({ userId: 1 })
 
@@ -4065,6 +4183,7 @@ const schema = {
   gridBacktestRequest: backtestRequest,
   botProfitChart,
   userProfitByHour,
+  fxRateDay: fxRateDaySchema,
   migration: migrationSchema,
   hedgeComboBotSchema,
   hedgeDcaBotSchema,

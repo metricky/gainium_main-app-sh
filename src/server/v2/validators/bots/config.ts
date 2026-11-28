@@ -76,6 +76,10 @@ import {
   SqzMomentumEnum as IndicatorsSqzMomentumEnum,
   SessionLevelsActiveEnum as IndicatorsSessionLevelsActiveEnum,
   PCCompareEnum as IndicatorsPCCompareEnum,
+  OBV_MA_TYPES,
+  OBV_MAX_MA_LENGTH,
+  CMF_MAX_LENGTH,
+  CHOP_MAX_LENGTH,
 } from '@gainium/indicators'
 import {
   COMBO_FORM_DEFAULTS,
@@ -84,12 +88,18 @@ import {
 } from '../../botDefaults'
 
 /**
- * MA types for the Bollinger, MACD and Keltner averages. McGinley Dynamic is
- * a Moving Average / MA Ratio type only: those indicators' classes would
- * compute it as an EMA.
+ * MA types for the Bollinger, MACD and Keltner averages. McGinley Dynamic,
+ * KAMA, ALMA and LSMA are Moving Average / MA Ratio types only: those
+ * indicators' classes would compute them as an EMA.
  */
+const MA_ONLY_TYPES: string[] = [
+  MAEnum.mcginley,
+  MAEnum.kama,
+  MAEnum.alma,
+  MAEnum.lsma,
+]
 const BASIS_MA_TYPES = Object.values(MAEnum).filter(
-  (t) => t !== MAEnum.mcginley,
+  (t) => !MA_ONLY_TYPES.includes(t),
 )
 
 /** Conditions that compare against one value — `bw` needs two. */
@@ -224,6 +234,11 @@ export const indicatorGroupConfig: Record<
     validators: [ValidatorsEnum.shouldBeValidEnumValue],
     enum: Object.values(IndicatorsLogicEnum),
   },
+  dcaLevel: {
+    required: false,
+    validators: [ValidatorsEnum.shouldBeString],
+    maxLength: 100,
+  },
 }
 
 // Complete field configuration for indicators
@@ -278,6 +293,15 @@ export const indicatorCoreConfig: Record<string, NestedFieldConfig> = {
   },
 
   // Optional fields
+  dcaLevel: {
+    required: false,
+    validators: [ValidatorsEnum.shouldBeString],
+    maxLength: 100,
+  },
+  hideOnChart: {
+    required: false,
+    validators: [ValidatorsEnum.shouldBeBoolean],
+  },
   signal: {
     required: false,
     validators: [ValidatorsEnum.shouldBeValidEnumValue],
@@ -1133,6 +1157,44 @@ export const indicatorCoreConfig: Record<string, NestedFieldConfig> = {
     validators: [ValidatorsEnum.shouldBeValidEnumValue],
     enum: Object.values(IndicatorsSqzMomentumEnum),
   },
+  // On-Balance Volume: the average of the OBV line (the indicators package's
+  // OBV_MA_TYPES — no vwma, price or mcginley) and its length
+  obvMaType: {
+    required: false,
+    validators: [ValidatorsEnum.shouldBeValidEnumValue],
+    enum: [...OBV_MA_TYPES],
+  },
+  obvMaLength: {
+    required: false,
+    validators: [
+      ValidatorsEnum.shouldBeNumber,
+      ValidatorsEnum.shouldBePositive,
+      ValidatorsEnum.shouldBeInteger,
+    ],
+    min: 1,
+    max: OBV_MAX_MA_LENGTH,
+  },
+  // Chaikin Money Flow length; Choppiness Index length (log10(1) = 0: 2+)
+  cmfLength: {
+    required: false,
+    validators: [
+      ValidatorsEnum.shouldBeNumber,
+      ValidatorsEnum.shouldBePositive,
+      ValidatorsEnum.shouldBeInteger,
+    ],
+    min: 1,
+    max: CMF_MAX_LENGTH,
+  },
+  chopLength: {
+    required: false,
+    validators: [
+      ValidatorsEnum.shouldBeNumber,
+      ValidatorsEnum.shouldBePositive,
+      ValidatorsEnum.shouldBeInteger,
+    ],
+    min: 2,
+    max: CHOP_MAX_LENGTH,
+  },
   // Divergence pivots / range (missing = 3 / 1 / 1 / 60); the lower range
   // must be below the upper one (checked across fields)
   divPivotLeft: {
@@ -1285,7 +1347,7 @@ export const validateNestedObjects = (
 
       // Additional constraints
       const isString = typeof value === 'string'
-      const num = isString ? parseFloat(value) : value
+      const num = isString ? readNumericText(value) : value
 
       // Numeric min/max validation
       if (
@@ -1319,7 +1381,7 @@ export const validateNestedObjects = (
         fieldConfig.maxPrecision !== undefined &&
         isString &&
         value !== '' &&
-        !isNaN(parseFloat(value))
+        !isNaN(readNumericText(value))
       ) {
         const maxPrec = fieldConfig.maxPrecision
         const parts = value.split('.')
@@ -1352,6 +1414,14 @@ export const validateNestedObjects = (
   return errors
 }
 
+/**
+ * Reads numeric text the way the bot engine does (`+value`): the whole text
+ * must be a number. `parseFloat` reads only a leading number, so "3,5" or
+ * "3abc" passed validation as 3 while the engine read NaN.
+ */
+export const readNumericText = (value: string): number =>
+  value.trim() === '' ? NaN : +value
+
 // Validator functions
 export const validators = {
   [ValidatorsEnum.shouldBeString]: (
@@ -1373,7 +1443,7 @@ export const validators = {
     if (typeof value === 'number') {
       num = value
     } else if (typeof value === 'string') {
-      num = parseFloat(value)
+      num = readNumericText(value)
       if (isNaN(num)) {
         return `Field ${fieldName} must be a valid number`
       }
@@ -1425,7 +1495,7 @@ export const validators = {
     value: any,
     fieldName: string,
   ): string | null => {
-    const num = typeof value === 'string' ? parseFloat(value) : value
+    const num = typeof value === 'string' ? readNumericText(value) : value
     if (typeof num !== 'number' || isNaN(num)) {
       return `Field ${fieldName} must be a valid number`
     }
@@ -1439,7 +1509,7 @@ export const validators = {
     value: any,
     fieldName: string,
   ): string | null => {
-    const num = typeof value === 'string' ? parseFloat(value) : value
+    const num = typeof value === 'string' ? readNumericText(value) : value
     if (typeof num !== 'number' || isNaN(num)) {
       return `Field ${fieldName} must be a valid number`
     }
@@ -1453,7 +1523,7 @@ export const validators = {
     value: any,
     fieldName: string,
   ): string | null => {
-    const num = typeof value === 'string' ? parseFloat(value) : value
+    const num = typeof value === 'string' ? readNumericText(value) : value
     if (typeof num !== 'number' || isNaN(num)) {
       return `Field ${fieldName} must be a valid number`
     }
@@ -1467,7 +1537,7 @@ export const validators = {
     value: any,
     fieldName: string,
   ): string | null => {
-    const num = typeof value === 'string' ? parseFloat(value) : value
+    const num = typeof value === 'string' ? readNumericText(value) : value
     if (typeof num !== 'number' || isNaN(num)) {
       return `Field ${fieldName} must be a valid number`
     }
@@ -1499,7 +1569,7 @@ export const validators = {
     // For string numbers, try to parse them
     if (typeof value === 'string') {
       if (value === '') return null // Empty string is handled by canBeEmptyString
-      const num = parseFloat(value)
+      const num = readNumericText(value)
       if (isNaN(num) || !isFinite(num)) {
         return `Field ${fieldName} must be a valid numeric string`
       }
@@ -1538,8 +1608,19 @@ export type FieldConfig = {
   maxLength?: number
 }
 
+/**
+ * Order-execution objects (OrderExecution in core/types.ts). Not part of the
+ * public v2 API yet: the bot form sets them over GraphQL until the engine
+ * honours every mode, then they get a nested validator here.
+ */
+type ExecutionSettingKey =
+  | 'entryExecution'
+  | 'dcaExecution'
+  | 'tpExecution'
+  | 'slExecution'
+
 export const dcaBotSchemaConfig: Record<
-  keyof typeof DCA_FORM_DEFAULTS,
+  Exclude<keyof typeof DCA_FORM_DEFAULTS, ExecutionSettingKey>,
   FieldConfig
 > = {
   pair: { validators: [ValidatorsEnum.shouldBeArray], min: 1 },
@@ -2371,7 +2452,7 @@ export const dcaBotSchemaConfig: Record<
 // Combo Bot extends DCA Bot with some additional/overridden fields
 // Some fields in ComboBotSettings type are not used - add dummy check for now
 export const comboBotSchemaConfig: Record<
-  keyof typeof COMBO_FORM_DEFAULTS,
+  Exclude<keyof typeof COMBO_FORM_DEFAULTS, ExecutionSettingKey>,
   FieldConfig
 > = {
   ...dcaBotSchemaConfig,

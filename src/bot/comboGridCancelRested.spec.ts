@@ -5,7 +5,9 @@ process.env.NODE_ENV = 'testing'
  * `179.a-venue-cancel-all-empties-a-combo-minigrid-for-good`.
  *
  * Drives the REAL `comboHelper.processCanceledOrder` (and `updateAssets` when
- * it prunes) off the mixin. The ladder is a futures combo minigrid created with
+ * it prunes) off the mixin, then the shared venue-cancel path that places a
+ * rested level back (`MainBot.noteVenueCancel` → `flushVenueCanceled` →
+ * `ComboBot.replaceVenueCanceled`, spec 247), as `processOrderQueue` does. The ladder is a futures combo minigrid created with
  * `lockClose`, whose every resting level the venue cancelled in one burst eight
  * hours after the last of them was placed. The prices and timestamps are the
  * production ones; how the levels split between the deal's two minigrids is
@@ -154,6 +156,7 @@ const buildBot = (opts: { dealStatus?: string } = {}) => {
     botId = BOT_ID
     minigridDealMap = new Map<string, Set<string>>()
     data: any = {
+      status: 'open',
       settings: { name: 'bot', pair: [SYMBOL] },
       flags: [],
       paperContext: false,
@@ -165,6 +168,8 @@ const buildBot = (opts: { dealStatus?: string } = {}) => {
     shouldProceed() {
       return true
     }
+    // The pass is run explicitly by `report`, not after the 2 s debounce.
+    scheduleVenueCanceled() {}
     getDeal(id?: string) {
       return id === DEAL_ID ? deal : undefined
     }
@@ -228,6 +233,8 @@ const buildBot = (opts: { dealStatus?: string } = {}) => {
     )
     if (i !== -1) live.splice(i, 1)
     await bot.processCanceledOrder(order, order.updateTime, false)
+    bot.noteVenueCancel(order)
+    await bot.flushVenueCanceled()
   }
 
   return {
@@ -311,6 +318,41 @@ describe('a venue cancel-all empties a combo minigrid for good (spec 179)', () =
     expect(minigrid.schema.grids).to.deep.equal({ buy: 0, sell: 4 })
     expect(minigrid.currentOrders).to.have.length(4)
     expect(placed).to.have.length(0)
+  })
+
+  it('keeps the sells of a cancel-all that lands seconds after a re-place', async () => {
+    // A venue cancel-all, the levels re-placed one by one, then a second
+    // cancel-all while the last of them had rested only seconds. Each such
+    // level is still a sell for coins the minigrid holds: none is a refusal,
+    // and pruning them dropped the minigrid's base with no fill. The offsets
+    // are the production shape (5 s to 59 s, about 1.4 s apart).
+    const { bot, minigrid, placed, savedMinigrid, report } = buildBot()
+    const offsets = [5_000, 21_000, 40_000, 59_000]
+    for (const [i, p] of SELL_PRICES.entries()) {
+      await report(
+        bot,
+        canceled(p, OrderSideEnum.sell, {
+          transactTime: CANCELED_AT - offsets[i],
+          updateTime: CANCELED_AT,
+        }),
+      )
+    }
+    expect(savedMinigrid).to.have.length(0)
+    expect(minigrid.schema.grids).to.deep.equal({
+      buy: BUY_PRICES.length,
+      sell: SELL_PRICES.length,
+    })
+    expect(
+      minigrid.currentOrders
+        .filter((g: any) => g.side === OrderSideEnum.sell)
+        .reduce((a: number, g: any) => a + g.qty, 0),
+    ).to.equal(SELL_PRICES.length * QTY)
+    expect(
+      placed
+        .flatMap((x) => x.orders.new)
+        .map((g: any) => `${g.side}@${g.price}`)
+        .sort(),
+    ).to.deep.equal(SELL_PRICES.map((p) => `${OrderSideEnum.sell}@${p}`).sort())
   })
 
   it('treats an order with no placement time as refused', async () => {

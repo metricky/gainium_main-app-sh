@@ -1,10 +1,13 @@
 import type DB from '../db'
+import { fiatPartFromUsd } from '../utils/fiatProfit'
 import {
   closeCancelRefusedMessage,
   exchangeInfoMissingStopMessage,
   startFailedMessage,
 } from './userNotice'
 import { isKeyPermissionRefusal } from './authGuard'
+import { isPositionAlreadyClosedReason } from './positionAlreadyClosed'
+import { heldAgainst } from './dca/opposingNetPosition'
 import {
   OrderSideEnum,
   StatusEnum,
@@ -29,6 +32,7 @@ import MainBot, {
   reconcileUnresolvedWarn,
 } from './main'
 import { observedFeeOnSide, observedFeeSplit } from './orderFee'
+import { estimatedFeeRate } from './placedOrderType'
 import { observedFeeLegs, accrueFeeLedger } from './feeLedger'
 import { gridBudgetVerdict, gridBudgetRefusalMessage } from './gridBudgetGuard'
 
@@ -53,8 +57,12 @@ import { botDb, transactionDb } from '../db/dbInit'
 import { DealStats } from './worker/statsService'
 import { botMonitor, CalculateGridLiveStatsParams } from './botMonitor'
 import { priceMovedSince } from './priceStreamGap'
-import { wasRestingWhenCanceled } from './combo/gridCancelRested'
-import { RunWithDelay } from '../utils/delay'
+import {
+  addGridProfitCorrection,
+  invalidGridProfitCorrection,
+  type GridCorrectionFill,
+  type ProfitCorrectionDelta,
+} from './profitCorrection'
 
 /**
  * Price in initial grids
@@ -99,11 +107,12 @@ const FLUSH_STATS_TIMEOUT_MS = 5000
 const { sleep } = utils
 
 /**
- * Quiet time after the last venue cancel of a grid level before the levels
- * are placed again, so a cancel-all burst is placed back in one pass.
- * Spec 201 §4.2.
+ * Spec 313 §4.3. Per bot id, the bot object whose close chase
+ * (`processSellAtStop`) is the live one in this process. A reposition timer
+ * of any other object for the same bot ends its chain instead of placing a
+ * second close beside the live one.
  */
-const VENUE_CANCEL_REPLACE_DELAY_MS = 2000
+const sellAtStopChase = new Map<string, object>()
 
 function createBotHelper<
   Schema extends BotSchema = BotSchema,
@@ -134,11 +143,6 @@ function createBotHelper<
    */
   class BotHelper extends ActualBaseClass {
     private ordersInProgress: Set<string> = new Set()
-    /**
-     * Grid levels the venue cancelled after they rested, waiting for
-     * {@link BotHelper#placeCanceledLevels}, by client order id. Spec 201.
-     */
-    private venueCanceledLevels: Map<string, Order> = new Map()
     /** DB instance to work with transactions collection */
     protected transactionDb: DB<TransactionSchema>
     /** Object to store swap asset order */
@@ -167,6 +171,15 @@ function createBotHelper<
     protected swapOrderQty = 0
     /** Close order timer */
     private closeOrderTimer: NodeJS.Timeout | null = null
+    /** Spec 313 §4.3: a `processSellAtStop` pass is running. */
+    private sellAtStopRunning = false
+    /** Spec 313 §4.3: the close type the chase uses, latest request wins. */
+    private sellAtStopType:
+      | CloseGRIDTypeEnum.closeByLimit
+      | CloseGRIDTypeEnum.closeByMarket
+      | null = null
+    /** Spec 313 §4.2: the close refused because the position is already flat. */
+    private closeFoundFlat: string | null = null
     /** Limit repostion timeout */
     private limitRepositionTimeout = 10000
     /** Stop filled. Latched until the next `start()` (spec 189 §6). */
@@ -195,6 +208,8 @@ function createBotHelper<
      * sweep and `checkOrders`, which replay filled orders by design.
      */
     private positionBooked: Set<string> = new Set()
+    /** Close orders whose executed part {@link BotHelper#bookPartialClose} booked (spec 273). */
+    private closeLegBooked: Set<string> = new Set()
     /** See `tpSlEntryPrice()` (spec 117). */
     private tpSlEntry: (ClearBotSchema['position'] & { entry: number }) | null =
       null
@@ -232,7 +247,6 @@ function createBotHelper<
       this.processFilledOrder = this.processFilledOrder.bind(this)
       this.processFilledSwap = this.processFilledSwap.bind(this)
       this.processLiquidationOrder = this.processLiquidationOrder.bind(this)
-      this.processCanceledOrder = this.processCanceledOrder.bind(this)
       this.handleUnknownOrder = this.handleUnknownOrder.bind(this)
       this.sortQueue = this.sortQueue.bind(this)
       this.processSellAtStop = this.processSellAtStop.bind(this)
@@ -246,7 +260,6 @@ function createBotHelper<
         sort: this.sortQueue,
         onFilled: this.processFilledOrder,
         onLiquidation: this.processLiquidationOrder,
-        onCanceled: this.processCanceledOrder,
       }
       this.callbackAfterUserStream = this.checkOrdersAfterReconnect.bind(this)
       this.priceTimerFn = this.priceTimerFn.bind(this)
@@ -1332,6 +1345,16 @@ function createBotHelper<
             pace: true,
             onAttempts: (n) => (attemptsForOrder = n),
           })
+          // See the DCA copy: a `-1` order the venue says it does not have is
+          // retired, not reported unresolved. Placing it again is left to the
+          // restart check, whose grid diff finds the empty level, exactly as
+          // for an order that check retires itself. Spec 306.
+          if (
+            isDefinitiveOrderNotFound(getOrder, this.data?.exchange) &&
+            this.retireNeverPlacedOrder(o, `${getOrder?.reason}`)
+          ) {
+            continue
+          }
           if (!getOrder || !getOrder.data) {
             unresolved.push(o.clientOrderId)
             unresolvedLookupAttempts += attemptsForOrder
@@ -1453,7 +1476,9 @@ function createBotHelper<
             )
             if (!tpslOrderData || !tpslOrderData.data) {
               this.handleWarn(
-                `Not enough data to get order ${activeTPSLOrder.clientOrderId}`,
+                `Not enough data to get order ${activeTPSLOrder.clientOrderId}${
+                  tpslOrderData?.reason ? `: ${tpslOrderData.reason}` : ''
+                }`,
               )
             } else if (tpslOrderData.status === StatusEnum.notok) {
               this.handleWarn(`Cannot get order ${tpslOrderData.reason}`)
@@ -1491,6 +1516,27 @@ function createBotHelper<
                 )
               } else if (
                 updatedOrder.status === 'PARTIALLY_FILLED' &&
+                this.futures
+              ) {
+                // Spec 274: the timers that kept this close going did not
+                // survive the restart. Hand it to the close path, which
+                // cancels it, books its executed part and closes the rest.
+                this.setOrder(updatedOrder)
+                this.handleLog(
+                  `Close order ${updatedOrder.clientOrderId} is PARTIALLY_FILLED after restart. Settling it and closing the rest of the position`,
+                )
+                this.restart = false
+                this.serviceRestart = false
+                this.updateOrderOnDb(updatedOrder)
+                this.blockCheck = false
+                this.endMethod(_id)
+                return this.processSellAtStop(
+                  updatedOrder.type === 'MARKET'
+                    ? CloseGRIDTypeEnum.closeByMarket
+                    : CloseGRIDTypeEnum.closeByLimit,
+                )
+              } else if (
+                updatedOrder.status === 'PARTIALLY_FILLED' &&
                 activeTPSLOrder.status === 'NEW'
               ) {
                 this.setOrder(updatedOrder)
@@ -1518,7 +1564,9 @@ function createBotHelper<
             )
             if (!swapData || !swapData.data) {
               this.handleWarn(
-                `Not enough data to get order ${activeSwapOrder.clientOrderId}`,
+                `Not enough data to get order ${activeSwapOrder.clientOrderId}${
+                  swapData?.reason ? `: ${swapData.reason}` : ''
+                }`,
               )
             } else if (swapData.status === StatusEnum.notok) {
               this.handleWarn(`Cannot get order ${swapData.reason}`)
@@ -1624,14 +1672,18 @@ function createBotHelper<
               })
               if (isReconcileDeferred(exchangeData)) {
                 // Left for a later pass; counted in the probe summary.
-              } else if (isDefinitiveOrderNotFound(exchangeData)) {
+              } else if (
+                isDefinitiveOrderNotFound(exchangeData, this.data?.exchange)
+              ) {
                 this.handleWarn(
                   `Order ${o.clientOrderId} not found on exchange: ${exchangeData?.reason}`,
                 )
                 this.noteOrderNotFound(o, `${exchangeData?.reason}`)
               } else if (!exchangeData || !exchangeData.data) {
                 this.handleWarn(
-                  `Not enough data to get order ${o.clientOrderId}`,
+                  `Not enough data to get order ${o.clientOrderId}${
+                    exchangeData?.reason ? `: ${exchangeData.reason}` : ''
+                  }`,
                 )
               } else {
                 if (exchangeData.status === StatusEnum.notok) {
@@ -1765,76 +1817,31 @@ function createBotHelper<
     /**
      * A grid level cancelled on the venue without the bot asking (the venue's
      * cancel-all, or the user on the exchange) is still a level the ladder
-     * wants. With no reaction here the bot kept its ladder and its active
-     * level counts while nothing rested, until a restart. Queue it to be
-     * placed again, as `checkOrders` does on a restart ("Send order again").
-     *
-     * Unchanged: the bot's own cancels (spec 095 ledger), and an order the
-     * venue refused as it was placed (spec 179's rested-vs-refused rule) are
-     * not retried. A cancel that executed part of the order is left alone.
-     * Spec 201 §4.1.
+     * wants. Which cancel reports qualify (not the bot's own, nothing
+     * executed, it rested) is decided once in `MainBot.noteVenueCancel`; the
+     * grid bot opts its levels in. Spec 201 §4.1, spec 247.
      */
-    async processCanceledOrder(
-      order: Order,
-      _updateTime: number,
-      _expired: boolean,
-    ): Promise<void> {
-      if (order.typeOrder !== TypeOrderEnum.regular) {
-        return
-      }
-      if (this.isOwnCancel(order.clientOrderId)) {
-        return
-      }
-      if (+order.executedQty > 0) {
-        return
-      }
-      if (!wasRestingWhenCanceled(order)) {
-        return
-      }
-      ;(this.venueCanceledLevels ??= new Map()).set(order.clientOrderId, order)
-      this.handleLog(
-        `Grid order ${order.clientOrderId} was cancelled on the exchange after resting, placing ${order.side} ${order.origPrice} again`,
-      )
-      this.scheduleCanceledLevels(this.botId)
-    }
-    /** One pass per burst of venue cancels. Spec 201 §4.2. */
-    @RunWithDelay(
-      (botId: string) => `placeCanceledGridLevels-${botId}`,
-      VENUE_CANCEL_REPLACE_DELAY_MS,
-    )
-    scheduleCanceledLevels(_botId: string) {
-      this.placeCanceledLevels(this.botId).catch((e) =>
-        this.handleWarn(
-          `Cannot place cancelled grid levels again: ${(e as Error)?.message ?? e}`,
-        ),
-      )
+    protected override replacesVenueCancel(order: Order): boolean {
+      return order.typeOrder === TypeOrderEnum.regular
     }
     /**
-     * Place the queued venue-cancelled levels again, under the mutex
-     * `limitOrders` holds so it never interleaves with a ladder rebuild. A
-     * level the current ladder no longer has (a fill rebuilt it meanwhile) is
-     * dropped; one that already rests is skipped by `placeRegularOrder`.
+     * Place a burst of venue-cancelled levels again in one pass, under the
+     * mutex `limitOrders` holds so it never interleaves with a ladder rebuild.
+     * A level the current ladder no longer has (a fill rebuilt it meanwhile)
+     * is dropped; one that already rests is skipped by `placeRegularOrder`.
      * Spec 201 §4.2.
      */
     @IdMute(mutex, (botId: string) => `${botId}`)
-    async placeCanceledLevels(_botId: string): Promise<void> {
-      const queued = [...(this.venueCanceledLevels?.values() ?? [])]
-      this.venueCanceledLevels?.clear()
+    protected override async replaceVenueCanceledBatch(
+      _botId: string,
+      queued: Order[],
+    ): Promise<number> {
       if (!queued.length || !this.data || this.blockLimit) {
-        return
-      }
-      if (
-        this.data.status !== BotStatusEnum.open &&
-        this.data.status !== BotStatusEnum.range
-      ) {
-        return
-      }
-      if (!this.shouldProceed()) {
-        return
+        return 0
       }
       const ed = await this.getExchangeInfo(this.data.settings.pair)
       if (!ed) {
-        return
+        return 0
       }
       let placed = 0
       for (const o of queued) {
@@ -1858,9 +1865,7 @@ function createBotHelper<
           }
         }
       }
-      this.handleLog(
-        `Placed ${placed}/${queued.length} grid level(s) again after exchange cancels`,
-      )
+      return placed
     }
     @IdMute(mutex, (botId: string) => `${botId}processFeeOrder`)
     private async processFeeOrder(_botId: string, order: Order) {
@@ -2217,9 +2222,10 @@ function createBotHelper<
           const { qty, side } = this.data.position
           const price = await this.closeEntryPrice(order.clientOrderId)
           const profit =
-            side === PositionSide.LONG
+            (side === PositionSide.LONG
               ? _price * qty - price * qty
-              : price * qty - _price * qty
+              : price * qty - _price * qty) -
+            (await this.closeLegFeeQuote(order, qty))
           const profitUsd =
             (await this.getUsdRate(this.data.symbol.symbol)) * profit
           this.data.profit = {
@@ -2865,6 +2871,7 @@ function createBotHelper<
       // In lockstep with `orders` above: `loadOrders` refills both, and the
       // position rebuild there re-seeds this one (spec `089` §4.3).
       this.positionBooked = new Set()
+      this.closeLegBooked = new Set()
       this.lockTpSlCheck = false
       this.lockProcessQueueMethod = false
       this.lastFilled = null
@@ -3340,16 +3347,9 @@ function createBotHelper<
       return null
     }
     private refreshTpSlEntry(fill?: Order): Promise<void> {
-      const settings = this.data?.settings
-      if (
-        !settings ||
-        !this.futures ||
-        !this.usesUnpairedEntry ||
-        !(
-          (settings.tpSl && settings.tpSlCondition === 'valueChanged') ||
-          (settings.sl && settings.slCondition === 'valueChanged')
-        )
-      ) {
+      // Spec 287: every neutral grid, whatever its TP/SL. Its realized is
+      // booked per matched pair, so the held coins are worth this entry.
+      if (!this.data?.settings || !this.futures || !this.usesUnpairedEntry) {
         return this.tpSlEntryQueue
       }
       // Chained, so the last refresh to finish is the last one started.
@@ -3386,21 +3386,71 @@ function createBotHelper<
       })
       return this.tpSlEntryQueue
     }
-    protected async profitAfterPositionClosed(result: Order) {
+    /**
+     * Spec 276. The fee of the fill that closed `qty` of a futures position, in
+     * the unit the close leg's PnL is booked in (price × qty). The venue's
+     * observed fee when the bot books observed fees (`BotFlags.feeByAsset`,
+     * the same gate `createTransaction` uses), scaled to `qty` when the order
+     * executed more; otherwise the stored rate it traded at (taker or maker,
+     * `estimatedFeeRate`) on the notional.
+     */
+    private async closeLegFeeQuote(result: Order, qty: number) {
+      const price = +result.price
+      if (!this.data || !(qty > 0) || !(price > 0)) {
+        return 0
+      }
+      if (this.data.flags?.includes(BotFlags.feeByAsset)) {
+        const observed = observedFeeOnSide(
+          observedFeeSplit(
+            result,
+            this.data.symbol.baseAsset,
+            this.data.symbol.quoteAsset,
+          ),
+          'quote',
+          price,
+        )
+        if (observed !== null) {
+          const executed = +result.executedQty
+          return executed > qty ? (observed * qty) / executed : observed
+        }
+      }
+      // Spec 304: a close that took liquidity (MARKET, or a LIMIT filled on
+      // arrival) paid taker, not maker.
+      return (
+        price *
+        qty *
+        estimatedFeeRate(result, await this.getUserFee(result.symbol))
+      )
+    }
+    /**
+     * @param closedQty the part of the position `result` closed, when it
+     *   closed only part of it (spec 273). Defaults to the whole position.
+     */
+    protected async profitAfterPositionClosed(
+      result: Order,
+      closedQty?: number,
+    ) {
       if (!this.data || !this.futures || this.data.position.qty === 0) {
         return
       }
-      const { qty, side } = this.data.position
+      const { side } = this.data.position
+      const qty =
+        closedQty === undefined
+          ? this.data.position.qty
+          : Math.min(closedQty, this.data.position.qty)
       const price = await this.closeEntryPrice(result.clientOrderId)
       if (!this.data || this.data.position.qty === 0) {
         return
       }
+      // Spec 276: the close fill's fee is a fraction of its notional, not of
+      // the PnL, so it is subtracted, not multiplied in.
       const profit =
         (side === PositionSide.LONG
           ? +result.price * qty - price * qty
-          : price * qty - +result.price * qty) *
-        (1 - ((await this.getUserFee(result.symbol))?.maker ?? 0))
-      const profitUsd = (await this.getUsdRate(result.symbol)) * profit
+          : price * qty - +result.price * qty) -
+        (await this.closeLegFeeQuote(result, qty))
+      const closeRate = await this.getUsdRate(result.symbol)
+      const profitUsd = closeRate * profit
       this.data.profit = {
         ...this.data.profit,
         total: this.data.profit.total + profit,
@@ -3416,9 +3466,56 @@ function createBotHelper<
       // `createTransaction` and silently drop the close. Booked once per fill:
       // the `position.qty === 0` guard above plus the `resetPosition()` every
       // caller runs straight after mean a replayed fill returns before here.
-      this.saveProfitToDb(profitUsd, result.updateTime || +new Date())
+      this.saveProfitToDb(
+        profitUsd,
+        result.updateTime || +new Date(),
+        this.coinm
+          ? undefined
+          : fiatPartFromUsd(this.data.symbol.quoteAsset, profitUsd, closeRate),
+      )
     }
     private async processSellAtStop(
+      type: CloseGRIDTypeEnum.closeByLimit | CloseGRIDTypeEnum.closeByMarket,
+      fromTimer = false,
+    ) {
+      // Spec 313 §4.3: one close chase per bot. A fresh request takes the
+      // chase over (and its type); a timer of a chase that was taken over
+      // ends, and a request that arrives while a pass runs is left to that
+      // pass, which re-arms with the latest type.
+      const chaseKey = `${this.botId}`
+      if (fromTimer) {
+        if (sellAtStopChase.get(chaseKey) !== this) {
+          this.handleLog(
+            'Close order chase is run by another pass. Not repositioning',
+          )
+          return
+        }
+      } else {
+        sellAtStopChase.set(chaseKey, this)
+        this.sellAtStopType = type
+      }
+      if (this.sellAtStopRunning) {
+        return
+      }
+      if (!fromTimer && this.closeOrderTimer) {
+        clearTimeout(this.closeOrderTimer)
+        this.closeOrderTimer = null
+      }
+      this.sellAtStopRunning = true
+      const timerBefore = this.closeOrderTimer
+      try {
+        return await this.sellAtStopPass(this.sellAtStopType ?? type)
+      } finally {
+        this.sellAtStopRunning = false
+        if (
+          this.closeOrderTimer === timerBefore &&
+          sellAtStopChase.get(chaseKey) === this
+        ) {
+          sellAtStopChase.delete(chaseKey)
+        }
+      }
+    }
+    private async sellAtStopPass(
       type: CloseGRIDTypeEnum.closeByLimit | CloseGRIDTypeEnum.closeByMarket,
     ) {
       if (this.data) {
@@ -3427,14 +3524,33 @@ function createBotHelper<
         if (!ed) {
           return
         }
+        // Spec 273: a part-filled futures close is not a finished one. It is
+        // settled below, so only a FILLED close ends the work here. Spot keeps
+        // the old guard: its close books balances, not a position.
         const findTP = this.getOrdersByStatusAndDealId({
-          status: ['FILLED', 'PARTIALLY_FILLED'],
+          status: this.futures ? ['FILLED'] : ['FILLED', 'PARTIALLY_FILLED'],
         }).find((o) => o.typeOrder === TypeOrderEnum.stop)
         if (!findTP && !this.stopFilled) {
+          if (this.futures) {
+            const settled = await this.settleRestingCloses()
+            if (settled === 'filled' || settled === 'refused') {
+              this.updateProgress()
+              return
+            }
+            if (settled === 'pending') {
+              this.retrySellAtStop(type)
+              return
+            }
+          }
           const price = await this.getLatestPrice(pair)
           await this.reportCloseCancelRefused(
             await this.cancelAllOrder(true, true, true),
           )
+          // Spec 313 §4.1: the sweep can find the previous close FILLED. Its
+          // fill finishes the close; a new one would only be refused.
+          if (this.stopFilled) {
+            return
+          }
           const progress = {
             text: BotProgressCodeEnum.placeStop,
             stage: 0,
@@ -3451,6 +3567,7 @@ function createBotHelper<
             this.handleLog('Position already closed. Executing stop method')
             return await this.stop(true)
           }
+          const closeId = this.getOrderId(`GRID-TP`)
           if (this.futures) {
             result = await this.sendGridToExchange(
               {
@@ -3460,7 +3577,7 @@ function createBotHelper<
                     : OrderSideEnum.buy,
                 qty: this.data.position.qty,
                 price: this.math.round(price, ed.priceAssetPrecision),
-                newClientOrderId: this.getOrderId(`GRID-TP`),
+                newClientOrderId: closeId,
                 number: 0,
                 type: TypeOrderEnum.stop,
               },
@@ -3495,7 +3612,7 @@ function createBotHelper<
                 side: !this.isShort ? OrderSideEnum.sell : OrderSideEnum.buy,
                 qty: qtyToSell,
                 price: this.math.round(price, ed.priceAssetPrecision),
-                newClientOrderId: this.getOrderId(`GRID-TP`),
+                newClientOrderId: closeId,
                 number: 0,
                 type: TypeOrderEnum.stop,
               },
@@ -3512,16 +3629,224 @@ function createBotHelper<
           if (result && result.status === 'FILLED') {
             this.processFilledStop(result)
           }
+          if (!result && (this.stopFilled || this.blockedByFlatClose(closeId))) {
+            // Spec 313 §4.1: the previous close filled while this one was on
+            // its way; its fill finishes the close.
+            if (this.stopFilled) {
+              return
+            }
+            // Spec 313 §4.2: the venue says there is no position left to
+            // close. That is the close done, not an error.
+            return await this.endCloseOnFlatPosition(closeId)
+          }
           // Spec 240 §4.3: a refused close (no order back) is retried like a
           // CANCELED one instead of leaving the grid open with nothing resting.
           if (!result || result.status !== 'FILLED') {
-            this.closeOrderTimer = setTimeout(() => {
-              this.handleLog('Reposition limit stop order')
-              this.processSellAtStop(type)
-            }, this.limitRepositionTimeout)
+            this.retrySellAtStop(type)
           }
         }
       }
+    }
+    private retrySellAtStop(
+      type: CloseGRIDTypeEnum.closeByLimit | CloseGRIDTypeEnum.closeByMarket,
+    ) {
+      if (this.closeOrderTimer) {
+        clearTimeout(this.closeOrderTimer)
+      }
+      this.closeOrderTimer = setTimeout(() => {
+        this.closeOrderTimer = null
+        this.handleLog('Reposition limit stop order')
+        this.processSellAtStop(type, true)
+      }, this.limitRepositionTimeout)
+    }
+    /**
+     * Spec 313 §4.2. A reduce-only futures close refused because the venue
+     * has no position left to reduce. Claimed here (so `sendOrderToExchange`
+     * does not report it or put the bot into error) unless the venue holds
+     * the position on the OTHER side, which is a real restriction (spec 262).
+     */
+    protected async closeRefusedOnFlatPosition(
+      order: Order,
+      reason: string,
+    ): Promise<boolean> {
+      if (
+        !this.data ||
+        !this.futures ||
+        order.typeOrder !== TypeOrderEnum.stop ||
+        !order.reduceOnly ||
+        !isPositionAlreadyClosedReason(reason)
+      ) {
+        return false
+      }
+      if (
+        !this.hedge &&
+        typeof this.exchange?.futures_getPositions === 'function'
+      ) {
+        try {
+          const positions = await this.exchange.futures_getPositions(
+            this.data.settings.pair,
+          )
+          const held =
+            positions?.status === StatusEnum.ok && positions.data
+              ? heldAgainst(
+                  { kind: 'positions', positions: positions.data },
+                  this.data.settings.pair,
+                  this.data.position.side === PositionSide.SHORT
+                    ? 'SHORT'
+                    : 'LONG',
+                )
+              : null
+          if (held) {
+            return false
+          }
+        } catch {
+          // An unreadable venue keeps the venue's word: nothing to reduce.
+        }
+      }
+      this.closeFoundFlat = order.clientOrderId
+      this.handleLog(
+        `Close order ${order.clientOrderId} refused because the position is already closed (${reason})`,
+      )
+      return true
+    }
+    private blockedByFlatClose(clientOrderId: string) {
+      return this.futures && this.closeFoundFlat === clientOrderId
+    }
+    /** Spec 313 §4.2: end a close whose position the venue reports flat. */
+    private async endCloseOnFlatPosition(clientOrderId: string) {
+      this.closeFoundFlat = null
+      if (this.closeOrderTimer) {
+        clearTimeout(this.closeOrderTimer)
+        this.closeOrderTimer = null
+      }
+      if (this.limitTimer) {
+        clearTimeout(this.limitTimer)
+      }
+      if (this.enterMarketTimer) {
+        clearTimeout(this.enterMarketTimer)
+      }
+      this.updateProgress()
+      this.handleLog(
+        `Close order ${clientOrderId} found the position already closed. Executing stop method`,
+      )
+      this.resetPosition()
+      return await this.stop(true)
+    }
+    /** Spec 274: re-run a take-profit / stop-loss close whose resting close could not be cancelled yet. */
+    protected retryCloseByTp(
+      msg: PriceMessage,
+      tpSl: ReturnType<typeof this.tpSl>,
+      forceMarket: boolean,
+    ) {
+      if (this.limitTimer) {
+        clearTimeout(this.limitTimer)
+      }
+      this.limitTimer = setTimeout(
+        () => this.closeBotByTp(this.botId, msg, tpSl, forceMarket),
+        this.orderLimitRepositionTimeout,
+      )
+    }
+    /** Spec 274: a key that may not cancel is not asked again (spec 232). */
+    protected clearCloseByTpTimers() {
+      if (this.limitTimer) {
+        clearTimeout(this.limitTimer)
+        this.limitTimer = null
+      }
+      if (this.enterMarketTimer) {
+        clearTimeout(this.enterMarketTimer)
+        this.enterMarketTimer = null
+      }
+    }
+    /**
+     * Spec 273. Cancel every close order a futures grid still has resting and
+     * book what each one executed into the position and the profit.
+     *
+     * The cancel never promotes a part-filled close to FILLED: the promoted
+     * row would reach `processFilledStop`, which books the WHOLE position as
+     * closed and stops the bot while the rest of it is still open on the
+     * exchange. A close the venue reports filled in full is handed to the
+     * fill path as before.
+     *
+     * @returns `filled` when a close had filled in full, `pending` when a
+     *   cancel did not go through (nothing new may be placed yet), `refused`
+     *   when the key may not cancel (reported to the user; retrying would
+     *   only extend a venue lockout, spec 232), `settled` when nothing
+     *   closing is left resting.
+     */
+    protected async settleRestingCloses(): Promise<
+      'settled' | 'filled' | 'pending' | 'refused'
+    > {
+      if (!this.futures) {
+        return 'settled'
+      }
+      const resting = this.getOrdersByStatusAndDealId({
+        status: this.orderStatuses,
+      }).filter((o) => o.typeOrder === TypeOrderEnum.stop)
+      if (!resting.length) {
+        return 'settled'
+      }
+      let outcome: 'settled' | 'pending' = 'settled'
+      let keyRefusal: string | null = null
+      // Spec 231: a cancel the venue accepted but still answers NEW stays
+      // tracked, so the next pass asks again instead of losing the order.
+      this.closingSweep = true
+      this.sweepKeyRefusal = null
+      try {
+        for (const order of resting) {
+          if (this.sweepKeyRefusal) {
+            break
+          }
+          const answer = await this.cancelOrderOnExchange(
+            order,
+            true,
+            true,
+            false,
+          )
+          // The cancel and the unknown-order lookup both update the held row.
+          const final = answer ?? order
+          if (final.status === 'FILLED') {
+            await this.handleUnknownOrder(final)
+            return 'filled'
+          }
+          if (final.status === 'NEW' || final.status === 'PARTIALLY_FILLED') {
+            outcome = 'pending'
+            continue
+          }
+          await this.bookPartialClose(final)
+        }
+      } finally {
+        this.closingSweep = false
+        keyRefusal = this.sweepKeyRefusal ?? null
+        this.sweepKeyRefusal = null
+      }
+      if (keyRefusal) {
+        await this.reportCloseCancelRefused(keyRefusal)
+        return 'refused'
+      }
+      return outcome
+    }
+    /**
+     * Spec 273. Fold the executed part of a close order that ended without
+     * filling in full into the position, and book its profit the way
+     * `processFilledStop` books a full close. Once per order.
+     */
+    private async bookPartialClose(order: Order) {
+      const executed = +order.executedQty
+      if (
+        !this.data ||
+        !this.futures ||
+        !(executed > 0) ||
+        this.positionBooked.has(order.clientOrderId) ||
+        this.closeLegBooked.has(order.clientOrderId)
+      ) {
+        return
+      }
+      this.closeLegBooked.add(order.clientOrderId)
+      this.handleLog(
+        `Close order ${order.clientOrderId} ended ${order.status} with ${executed} of ${order.origQty} executed. Booking it, then closing the rest of the position`,
+      )
+      await this.profitAfterPositionClosed(order, executed)
+      await this.calculatePosition(order)
     }
     private async processFilledStop(order: Order) {
       // Spec 189: every path that books the closing fill latches the close.
@@ -3577,6 +3902,12 @@ function createBotHelper<
                 this.data.initialBalances.quote)
           const profitUsd =
             (profit - fee) * (await this.getUsdRate(this.data.symbol.symbol))
+          const fiatPart = {
+            asset: this.profitBase
+              ? this.data.symbol.baseAsset
+              : this.data.symbol.quoteAsset,
+            amount: profit - fee,
+          }
           if (!this.shouldProceed()) {
             return
           }
@@ -3644,7 +3975,7 @@ function createBotHelper<
             // fill's clientOrderId under a unique index, so a fill already
             // booked by `closeBotByTp` or by an earlier delivery is refused
             // here and cannot be counted twice.
-            this.saveProfitToDb(profitUsd, res.data.updateTime)
+            this.saveProfitToDb(profitUsd, res.data.updateTime, fiatPart)
             // Carried into memory the way `profitAfterPositionClosed` carries
             // it, under the SAME gate as the ledger write above. `updateData`
             // `$set`s an absolute profit, so a close leg left only in the
@@ -3709,6 +4040,9 @@ function createBotHelper<
         return await this.processSellAtStop(close)
       }
       this.blockLimit = true
+      // Spec 273: a close left part-filled is cancelled and its executed part
+      // booked. Nothing new is placed — "cancel" leaves the position open.
+      await this.settleRestingCloses()
       await this.reportCloseCancelRefused(
         await this.cancelAllOrder(cancelPartiallyFilled, false, true),
       )
@@ -4414,6 +4748,12 @@ function createBotHelper<
         const totalFreeQuote =
           (profitFreeQuote || profitQuote) -
           (comQuote === 0 ? comBase * price : comQuote)
+        // Spec 275: a futures BUY keeps its fee in `comBase` and leaves
+        // `comQuote` at 0 (the shape orderFee.ts documents), so the quote
+        // running totals below must convert it, as `totalQuote` does for USD.
+        // The row's `feeBase`/`feeQuote` and `feePaid` keep that shape.
+        const feeQuoteInProfit =
+          this.futures && comQuote === 0 ? comBase * price : comQuote
         const usdRate = await this.getUsdRate(pair)
         profitUsdt = totalQuote * usdRate
         freeProfitUsd = (totalFreeQuote || totalQuote) * usdRate
@@ -4456,7 +4796,7 @@ function createBotHelper<
           paperContext: this.data.paperContext,
           cummulativeProfitBase: this.data.profit.total + profitBase - comBase,
           cummulativeProfitQuote:
-            this.data.profit.total + profitQuote - comQuote,
+            this.data.profit.total + profitQuote - feeQuoteInProfit,
           cummulativeProfitUsdt: this.data.profit.totalUsd + profitUsdt,
           index: o.clientOrderId,
         }
@@ -4472,7 +4812,10 @@ function createBotHelper<
           )
         }
         if (res.status === StatusEnum.ok) {
-          this.saveProfitToDb(profitUsdt, res.data.updateTime)
+          this.saveProfitToDb(profitUsdt, res.data.updateTime, {
+            asset: ed.quoteAsset.name,
+            amount: totalQuote,
+          })
           const data: Partial<BotData> = {
             transactionsCount: {
               buy: this.data?.transactionsCount?.buy
@@ -4493,10 +4836,10 @@ function createBotHelper<
                 ? this.data?.profit?.total +
                   (this.data.settings.profitCurrency === 'base'
                     ? profitBase - comBase
-                    : profitQuote - comQuote)
+                    : profitQuote - feeQuoteInProfit)
                 : this.data?.settings.profitCurrency === 'base'
                   ? profitBase - comBase
-                  : profitQuote - comQuote,
+                  : profitQuote - feeQuoteInProfit,
               // Spec 014 §2.2: an off-pair fee's USD value moves totalUsd
               // only — the native-currency `total` above is unaffected,
               // since the fee was never booked to base/quote for that leg.
@@ -4509,10 +4852,10 @@ function createBotHelper<
                   ? (this.data?.profit?.freeTotal || this.data.profit.total) +
                     (this.data.settings.profitCurrency === 'base'
                       ? (profitFreeBase || profitFreeBase) - comBase
-                      : (profitFreeQuote || profitQuote) - comQuote)
+                      : (profitFreeQuote || profitQuote) - feeQuoteInProfit)
                   : this.data?.settings.profitCurrency === 'base'
                     ? (profitFreeBase || profitFreeBase) - comBase
-                    : (profitFreeQuote || profitQuote) - comQuote,
+                    : (profitFreeQuote || profitQuote) - feeQuoteInProfit,
               freeTotalUsd:
                 this.data.profit.freeTotalUsd || this.data?.profit?.totalUsd
                   ? (this.data.profit.freeTotalUsd ||
@@ -5225,6 +5568,7 @@ function createBotHelper<
           const prices = allPrices.data.filter((p) => p.pair === symbol)
           for (const p of prices) {
             restPrice = p.price
+            this.checkOutOfBandOrders(p.pair, p.price)
             this.priceUpdateCallback(this.botId, {
               symbol: p.pair,
               price: p.price,
@@ -5269,7 +5613,10 @@ function createBotHelper<
         const find = this.allOrders.find(
           (o) => o.typeOrder === TypeOrderEnum.stop,
         )
-        if (find?.status === 'PARTIALLY_FILLED') {
+        // Spec 274: a part-filled futures close is settled below (cancel,
+        // book the executed part, close the rest). Spot keeps the old guard:
+        // its close books balances, not a position.
+        if (find?.status === 'PARTIALLY_FILLED' && !this.futures) {
           this.handleLog(
             `Found close order with status partially filled ${find.clientOrderId}`,
           )
@@ -5309,6 +5656,22 @@ function createBotHelper<
             result === TpSlReturn.sl)
         ) {
           this.blockLimit = true
+          if (this.futures) {
+            // Spec 274, as `processSellAtStop` does since spec 273: cancel a
+            // resting close without promoting it, book what it executed, and
+            // only then size the next close from what is left.
+            const settled = await this.settleRestingCloses()
+            if (settled === 'filled' || settled === 'refused') {
+              if (settled === 'refused') {
+                this.clearCloseByTpTimers()
+              }
+              return
+            }
+            if (settled === 'pending') {
+              this.retryCloseByTp(msg, { value: result, text }, forceMarket)
+              return
+            }
+          }
           await this.cancelAllOrder(true, true, true)
           const payload: { grid?: Grid; additional?: OrderAdditionalParams } =
             {}
@@ -5377,7 +5740,35 @@ function createBotHelper<
               payload.additional,
               ed,
             )
-            if (resultOrder && resultOrder.status !== 'FILLED') {
+            // Spec 240 §4.3, as in `processSellAtStop`: a futures close that came
+            // back with no order leaves the position open, so it is retried like
+            // a resting one instead of stopping the bot over an open position.
+            // The close is reduce-only: if the first one was accepted and its
+            // answer lost, the retry finds the position flat (and stops) or the
+            // venue refuses it — it can never close more than the position.
+            const noOrderBack = !resultOrder && this.futures
+            // Spec 313 §4.2, as in `processSellAtStop`.
+            if (
+              noOrderBack &&
+              (this.stopFilled ||
+                this.blockedByFlatClose(payload.grid.newClientOrderId))
+            ) {
+              if (this.stopFilled) {
+                return
+              }
+              return await this.endCloseOnFlatPosition(
+                payload.grid.newClientOrderId,
+              )
+            }
+            if (noOrderBack) {
+              this.handleLog(
+                'Close order not placed while the position is open. Retrying',
+              )
+            }
+            if (
+              noOrderBack ||
+              (resultOrder && resultOrder.status !== 'FILLED')
+            ) {
               this.startTimeoutTime = +new Date()
               if (
                 this.enterMarketTimeout === 0 ||
@@ -5479,6 +5870,12 @@ function createBotHelper<
               const profitUsd =
                 (profit - fee) *
                 (await this.getUsdRate(this.data.symbol.symbol))
+              const fiatPart = {
+                asset: this.profitBase
+                  ? this.data.symbol.baseAsset
+                  : this.data.symbol.quoteAsset,
+                amount: profit - fee,
+              }
               const res = await this.transactionDb.createData({
                 updateTime: resultOrder.updateTime,
                 side: resultOrder.side,
@@ -5558,7 +5955,7 @@ function createBotHelper<
                 // fill — this one the venue's synchronous answer, that one the
                 // user stream's delivery — and the unique `index` is what
                 // decides which of them books it.
-                this.saveProfitToDb(profitUsd, res.data.updateTime)
+                this.saveProfitToDb(profitUsd, res.data.updateTime, fiatPart)
                 // Same reason, and under the same gate, as in
                 // `processFilledStop` (spec 073).
                 this.data.profit = {
@@ -5913,6 +6310,116 @@ function createBotHelper<
         }
       }
     }
+
+    /**
+     * Add an out-of-band correction to this GRID bot's realized profit (core
+     * spec 284), the grid counterpart of the DCA helper's method of the same
+     * name (spec 239). Internal-API method, reached by bot id through
+     * `callBotFunctionFromMeta` on the grid bot host.
+     *
+     * The worker owns `data.profit` while it runs: `createTransaction` adds to
+     * the in-memory copy and `$set`s it whole, so a database write alone is
+     * overwritten at the next booking. This adds the delta to the in-memory
+     * copy and persists it with the id in `profitCorrections`, so a repeat of
+     * the same id is a no-op.
+     *
+     * `fill`, when given, is a fill the bot never booked. Its counters move
+     * the way a booking moves them (`transactionsCount`, the futures position
+     * through `calculatePosition` and its once-per-fill guard, `feePaid` on a
+     * `feeByAsset` bot, the hourly account profit). It places, cancels and
+     * re-prices nothing: the grid's orders are not touched.
+     *
+     * Returns `applied`, `duplicate`, or `refused: <why>`. Never throws.
+     */
+    public async applyProfitCorrection(
+      delta: ProfitCorrectionDelta,
+      reason: string,
+      correctionId: string,
+      fill?: GridCorrectionFill,
+    ): Promise<string> {
+      let added = false
+      try {
+        const invalid = invalidGridProfitCorrection(delta, correctionId, fill)
+        if (invalid) {
+          return `refused: ${invalid}`
+        }
+        if (this.botType !== BotType.grid) {
+          return 'refused: only a grid bot is served here'
+        }
+        if (!this.loadingComplete || !this.data?.profit) {
+          // loadData() would replace `data` from the snapshot after us.
+          return 'refused: bot data not loaded yet'
+        }
+        const applied: string[] = this.data.profitCorrections ?? []
+        if (applied.includes(correctionId)) {
+          this.handleLog(`Profit correction ${correctionId} already applied`)
+          return 'duplicate'
+        }
+        const before = this.data.profit
+        const profitCorrections = [...applied, correctionId]
+        this.data.profit = addGridProfitCorrection(this.data.profit, delta)
+        this.data.profitCorrections = profitCorrections
+        const update: Partial<ClearBotSchema> = {
+          profit: { ...this.data.profit },
+          profitCorrections,
+        }
+        if (fill) {
+          const count = this.data.transactionsCount ?? { buy: 0, sell: 0 }
+          this.data.transactionsCount = {
+            buy: (count.buy ?? 0) + (fill.side === 'BUY' ? 1 : 0),
+            sell: (count.sell ?? 0) + (fill.side === 'SELL' ? 1 : 0),
+          }
+          update.transactionsCount = this.data.transactionsCount
+          if (this.data.flags?.includes(BotFlags.feeByAsset)) {
+            this.data.feePaid = {
+              base: (this.data.feePaid?.base ?? 0) + fill.fee.base,
+              quote: (this.data.feePaid?.quote ?? 0) + fill.fee.quote,
+            }
+            update.feePaid = this.data.feePaid
+          }
+        }
+        added = true
+        this.handleLog(
+          `Profit correction ${correctionId} (${reason}): total ${before.total} -> ${this.data.profit.total}, totalUsd ${before.totalUsd} -> ${this.data.profit.totalUsd}${fill ? `, fill ${fill.clientOrderId} ${fill.side} ${fill.qty} @ ${fill.price}` : ''}`,
+        )
+        if (fill) {
+          // Persists the position itself; refused if this fill is already in.
+          await this.calculatePosition({
+            clientOrderId: fill.clientOrderId,
+            side: fill.side,
+            symbol: this.data.settings.pair,
+            price: `${fill.price}`,
+            origQty: `${fill.qty}`,
+            executedQty: `${fill.qty}`,
+            updateTime: fill.updateTime,
+          } as Order)
+        }
+        await this.updateData(update)
+        // updateData schedules the Redis snapshot with a delay; a restart
+        // inside that window would restore the uncorrected profit.
+        await this.setToRedis('botData', this.data)
+        if (fill) {
+          this.saveProfitToDb(delta.totalUsd, fill.updateTime, {
+            asset: this.data.symbol?.quoteAsset ?? '',
+            amount: delta.total,
+          })
+        }
+        this.emit('bot settings update', {
+          profit: this.data.profit,
+          ...(update.transactionsCount
+            ? { transactionsCount: update.transactionsCount }
+            : {}),
+          ...(update.feePaid ? { feePaid: update.feePaid } : {}),
+        })
+        return 'applied'
+      } catch (e) {
+        const why = (e as Error)?.message ?? `${e}`
+        this.handleWarn(`Profit correction ${correctionId} failed: ${why}`)
+        // Once added in memory the correction stays: the next booking
+        // persists it, and a repeat must still be a no-op.
+        return added ? `applied, persist failed: ${why}` : `refused: ${why}`
+      }
+    }
     @IdMute(mutex, (botId: string) => `${botId}updateLiveStats`)
     async updateLiveStats(_botId: string, time: number) {
       if (!this.data || !this.shouldProceed()) {
@@ -5930,6 +6437,14 @@ function createBotHelper<
       }
       this.handleDebug(`Updating live stats at time ${time}`)
       this.lastStatsCheck = time
+      // Spec 287: a position no fill refreshed (restart, out-of-range grid).
+      if (
+        this.futures &&
+        this.data.position &&
+        this.tpSlEntryPrice(this.data.position) === null
+      ) {
+        await this.tpSlEntryQueue
+      }
       const botStats: CalculateGridLiveStatsParams = {
         bot: {
           _id: this.botId,

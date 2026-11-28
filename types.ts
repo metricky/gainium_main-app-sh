@@ -22,6 +22,7 @@ import {
   CandleResult,
   OrderBlockResult,
   SqueezeResult,
+  OBVResult,
 } from '@gainium/indicators'
 import {
   DCABacktestingInput,
@@ -483,6 +484,37 @@ export enum OrderTypeEnum {
   market = 'MARKET',
 }
 
+/**
+ * How an order is executed — one shape for the base order, DCA orders and every
+ * exit (take profit, stop loss). Mirrors `OrderExecution` in the dashboard's
+ * `core/src/types/orderExecution.ts`; keep the two identical.
+ *
+ * Absent on a bot means "derive from the legacy fields" (startOrderType,
+ * notUseLimitReposition, useLimitTimeout/limitTimeout, dcaByMarket,
+ * closeOrderType, closeDealType, comboTpLimit, comboSlLimit).
+ */
+export type OrderExecutionMode = 'market' | 'limit' | 'chase' | 'split'
+export interface OrderExecution {
+  mode: OrderExecutionMode
+  /** chase: seconds between re-prices. */
+  repriceSec?: number
+  /** chase: never re-price further than this % from the trigger price. 0 = no cap. */
+  maxChasePerc?: number
+  /** limit / chase ("Enter market timeout"): seconds unfilled before the rest is executed at market. 0 = never. */
+  timeoutSec?: number
+  /** split: number of slices. */
+  slices?: number
+  /** split: iceberg = next slice after the previous fills; twap = on a timer. */
+  pace?: 'iceberg' | 'twap'
+  /** split: seconds between slices. */
+  sliceIntervalSec?: number
+  /** split: limit = rests at the trigger price (price-level triggers only). */
+  sliceMode?: 'market' | 'chase' | 'limit'
+  /** split: stop placing slices when price moves this % against the trigger. 0 = no floor. */
+  floorPerc?: number
+  onFloor?: 'pause' | 'market'
+}
+
 export enum StartConditionEnum {
   asap = 'ASAP',
   manual = 'Manual',
@@ -573,6 +605,13 @@ export type SettingsIndicators = {
   indicatorInterval: ExchangeIntervals
   groupId: string
   uuid: string
+  /**
+   * DCA by indicators: the ladder level this `startDca` condition belongs to.
+   * Unset = the indicator is a level of its own (see bot/dca/indicatorLevels).
+   */
+  dcaLevel?: string
+  /** Keep the indicator off the dashboard chart. Display only. */
+  hideOnChart?: boolean
   signal?: TradingviewAnalysisSignalEnum
   condition?: TradingviewAnalysisConditionEnum
   checkLevel?: number
@@ -763,6 +802,18 @@ export type SettingsIndicators = {
   sqzSignal?: SqzSignalEnum
   /** Squeeze Momentum: the momentum required (default positive). */
   sqzMomentum?: SqzMomentumEnum
+  /**
+   * On-Balance Volume: the moving average the OBV line is compared with
+   * (default sma). One of `@gainium/indicators` OBV_MA_TYPES — not vwma,
+   * price or mcginley.
+   */
+  obvMaType?: MAEnum
+  /** On-Balance Volume: length of that moving average, 1…1000 (default 20). */
+  obvMaLength?: number
+  /** Chaikin Money Flow: length, 1…1000 (default 20). */
+  cmfLength?: number
+  /** Choppiness Index: length, 2…1000 (default 14). */
+  chopLength?: number
   /**
    * Divergence: pivot bars left / right and the bars range between two
    * pivots. Missing = the DIV defaults (3 / 1 / 1 / 60) and the room the
@@ -1064,7 +1115,7 @@ export type DCACustom = {
 
 /**
  * One indicator-DCA ladder level as it stood when the deal opened. Level N is
- * the N-th `startDca` indicator. Frozen per deal so a bot-settings save cannot
+ * the N-th `startDca` level (bot/dca/indicatorLevels). Frozen per deal so a bot-settings save cannot
  * resize or move the safety orders of a deal that is already running.
  */
 export type DCAIndicatorLevel = {
@@ -1108,6 +1159,8 @@ export type SettingsIndicatorGroup = {
    * the bot-level logic (startDealLogic, stopDealLogic, ...).
    */
   join?: IndicatorsLogicEnum
+  /** `startDca` groups only: the DCA ladder level whose conditions it holds. */
+  dcaLevel?: string
 }
 
 export enum RRSlTypeEnum {
@@ -1205,6 +1258,14 @@ export interface DCABotSettings extends BaseSettings {
   minTp?: string
   closeDealType?: CloseDCATypeEnum
   closeOrderType?: OrderTypeEnum
+  /** How the base order executes. Absent = derived from the legacy fields. */
+  entryExecution?: OrderExecution | null
+  /** How DCA orders execute. Absent = derived from the legacy fields. */
+  dcaExecution?: OrderExecution | null
+  /** How the take profit executes. Absent = derived from the legacy fields. */
+  tpExecution?: OrderExecution | null
+  /** How the stop loss executes. Absent = derived from the legacy fields. */
+  slExecution?: OrderExecution | null
   terminalDealType?: TerminalDealTypeEnum
   useMultiTp?: boolean
   multiTp?: MultiTP[]
@@ -1605,9 +1666,14 @@ export type DCADealsSettings = Pick<
   | 'dcaVolumeRequiredChange'
   | 'closeOrderType'
   | 'dcaByMarket'
+  | 'dcaExecution'
+  | 'tpExecution'
+  | 'slExecution'
 > & {
   avgPrice: number
   changed: boolean
+  /** Spec 250 — settings a person's edit left different from the bot's. */
+  changedKeys?: string[]
   dcaIndicatorLevels?: DCAIndicatorLevel[]
   /**
    * Deal-only limit on an indicator / custom ladder, set by the deal's
@@ -1690,6 +1756,18 @@ export enum DCADealFlags {
   externalTp = 'externalTp',
   externalSl = 'externalSl',
   feeByAsset = 'feeByAsset',
+  /**
+   * Spec `277`. The deal's position was closed on the exchange without the bot
+   * (a liquidation, a hand close, another tool); the close was booked from the
+   * venue's own fills when they covered it.
+   */
+  closedExternally = 'closedExternally',
+  /**
+   * Spec `277`. Set with `closedExternally` when the venue's fills could not be
+   * read or did not cover the deal: the deal's booked profit is NOT its real
+   * result, which is unknown.
+   */
+  profitUnknown = 'profitUnknown',
 }
 
 export enum DCACloseTriggerEnum {
@@ -1750,6 +1828,12 @@ export type SignalDealOverrides = {
 export interface DCADealsSchema extends SchemaI {
   action?: ActionsEnum
   closeTrigger?: DCACloseTriggerEnum
+  /**
+   * Spec `267`. Base the close could not sell: the take profit ran short and
+   * the venue refused the sweep of the rest for insufficient balance. Unset on
+   * every close that sold everything.
+   */
+  unsoldBase?: number
   flags?: DCADealFlags[]
   balanceStart?: number
   cost?: number
@@ -1847,6 +1931,52 @@ export interface DCADealsSchema extends SchemaI {
    * (`executeNextDcaLevel` with `missedLevel`). Absent or empty = none.
    */
   missedLevels?: { level: number; price: number; qty: number }[]
+  /**
+   * Spec 264: orders the venue refuses for sitting too far from the price
+   * (its band, spec 258), held by the engine until the price comes within
+   * range. Shown on the chart as where they will rest. Absent or empty = none.
+   */
+  heldOrders?: {
+    side: string
+    price: number
+    qty: number
+    typeOrder: string
+    minigridId?: string | null
+    dcaLevel?: number | null
+    band: number
+    since: number
+  }[]
+  /**
+   * Spec 242 §4.5/§6.5: a split order in progress on this deal — the base
+   * order (`entry`) or a take-profit / stop-loss close (`tp` / `sl`). Lets a
+   * restarted bot resume it and lets the invariant sentinel see a stalled one.
+   * Null or absent = none.
+   */
+  executionSplit?: {
+    stage: 'entry' | 'tp' | 'sl'
+    execution: OrderExecution
+    sizes: number[]
+    index: number
+    triggerPrice: number
+    startedAt: number
+    updatedAt: number
+  } | null
+  /**
+   * Spec 242 §4.3: a bot-driven limit / chasing close in progress — when it was
+   * first placed and its timeout. Null or absent = none.
+   */
+  closeExecution?: {
+    mode: 'limit' | 'chase'
+    triggerPrice: number
+    startedAt: number
+    timeoutSec: number
+    repriceSec: number
+    maxChasePerc?: number
+    /** Spec 242 §4.3.1 — re-placements price from the top of the book. */
+    book?: boolean
+    /** Spec 249 — a manual limit close at the person's own price. */
+    limitPrice?: number
+  } | null
   isDeleted?: boolean
   feeBalance?: number
   moveSlActivated?: boolean
@@ -1858,6 +1988,8 @@ export interface DCADealsSchema extends SchemaI {
    * profit lock into a market close at an arbitrary price.
    */
   moveSlArmed?: boolean
+  /** Spec 272 §1.6: a stop loss armed only by the missing-condition default has seen a tick on its safe side. */
+  defaultSlArmed?: boolean
   newBalance?: boolean
   sizes?: Sizes
   /** main-app spec 044 — absent unless the bot funded the deal itself. */
@@ -2059,6 +2191,12 @@ export type AddFundsSettings = {
    * fill scales the deal by `1 ± executed / positionBase`.
    */
   positionBase?: number
+  /**
+   * How a manual add is placed (Add funds dialog). `chase` and `split` run
+   * through the deal's slice runner; `limit` / `market` / absent keep the
+   * plain `useLimitPrice` order. Add funds on DCA deals only.
+   */
+  execution?: OrderExecution | null
 }
 
 export interface ComboDealsSchema extends DCADealsSchema {
@@ -2417,6 +2555,25 @@ export type ExchangeInUser = {
    * self-hosted install has one.
    */
   rotationFlag?: ExchangeRotationFlag
+  /**
+   * Hyperliquid only: where the connection's API (agent) wallet stands —
+   * address, expiry and the state of the expiry notices. Absent until the
+   * cloud expiry sync or a credential change reads it.
+   */
+  hlAgent?: ExchangeHlAgent
+}
+
+export type ExchangeHlAgent = {
+  address?: string
+  walletHash?: string
+  state?: 'active' | 'expired' | 'missing' | 'master' | 'unknown'
+  expiresAt?: number | null
+  checkedAt?: number
+  /** The `expiresAt` the notice ladder below belongs to. */
+  noticeFor?: number | null
+  /** Last ladder rung sent, in days before expiry (negative = after). */
+  noticeStage?: number | null
+  lastNoticeAt?: number
 }
 
 export interface FavoritePairsSchema extends SchemaI {
@@ -2814,6 +2971,9 @@ export type PositionInBot = {
 export interface BotSchema extends MainBot<BotSettings> {
   /** Grid bots have no dcaBot/comboBot-style `flags` field today (spec 014 §3). */
   flags?: string[]
+  /** Ids of the out-of-band profit corrections already added to `profit`
+   * (grid `applyProfitCorrection`, core spec 284); a repeat is a no-op. */
+  profitCorrections?: string[]
   /** Per-asset fee ledger (spec 014 §2.1) — one entry per asset a fee was ever
    *  observed to be paid in, gated behind `BotFlags.feeByAsset`. */
   feeByAsset?: { asset: string; total: number; totalUsd: number }[]
@@ -4240,6 +4400,12 @@ export type Order = CommonOrder & {
   refPriceAt?: number
   /** ms epoch on our clock immediately before the placement request left this process. */
   sentAt?: number
+  /**
+   * Sent as LIMIT and traded at once on placement, because the book had
+   * already crossed its price: it took liquidity (taker) and is priced from
+   * its fills. `type` stays LIMIT, the type we sent. Spec 243.
+   */
+  filledOnArrival?: boolean
   /** ms epoch on our clock when the placement answer came back to this process. */
   ackAt?: number
   tpSlTarget?: string
@@ -4597,6 +4763,16 @@ export type AccountFill = {
   quantity: string
   timestamp: number
   fillType?: string
+  /**
+   * Who placed the order, where the venue says (Bitget `enterPointSource`:
+   * `API`, `WEB`, `IOS`, `ANDROID`, `SYS`). Bitget fills carry no client order
+   * id, so this is what tells a bot's API order from a hand trade there.
+   */
+  source?: string
+  /** Fee paid on the fill in the quote coin, positive, where the venue says. */
+  fee?: string
+  /** Profit the venue booked on this fill, in the margin coin (Binance futures). */
+  realizedPnl?: string
 }
 
 export type FundingRateResponse = {
@@ -4689,6 +4865,9 @@ export enum IndicatorEnum {
   candle = 'CANDLE',
   ob = 'OB',
   sqz = 'SQZ',
+  obv = 'OBV',
+  cmf = 'CMF',
+  chop = 'CHOP',
 }
 
 /**
@@ -4722,6 +4901,9 @@ export enum MAEnum {
   hma = 'hma',
   rma = 'rma',
   mcginley = 'mcginley',
+  kama = 'kama',
+  alma = 'alma',
+  lsma = 'lsma',
 }
 
 export enum RangeType {
@@ -4762,6 +4944,8 @@ export type IndicatorHistory = { time: number } & (
         | IndicatorEnum.bbpb
         | IndicatorEnum.kcpb
         | IndicatorEnum.unpnl
+        | IndicatorEnum.cmf
+        | IndicatorEnum.chop
       value: PercentileResult
     }
   | {
@@ -4810,6 +4994,7 @@ export type IndicatorHistory = { time: number } & (
   | { type: IndicatorEnum.candle; value: CandleResult }
   | { type: IndicatorEnum.ob; value: OrderBlockResult }
   | { type: IndicatorEnum.sqz; value: SqueezeResult }
+  | { type: IndicatorEnum.obv; value: OBVResult }
   | { type: IndicatorEnum.session; value: boolean }
   | { type: IndicatorEnum.session; value: SessionLevelsResult }
 )
@@ -4847,6 +5032,8 @@ export type DivergenceOscillators =
   | IndicatorEnum.vo
   | IndicatorEnum.bbpb
   | IndicatorEnum.stoch
+  | IndicatorEnum.obv
+  | IndicatorEnum.cmf
 
 /** Smoothing of a smoothable oscillator's config; absent = off. */
 type Smoothing = {
@@ -4856,6 +5043,14 @@ type Smoothing = {
 }
 
 export type IndicatorConfig =
+  | {
+      // the MA of the OBV line; the condition reads only OBV vs that MA
+      type: IndicatorEnum.obv
+      obvMaType: MAEnum | string
+      obvMaLength: number
+    }
+  | { type: IndicatorEnum.cmf; cmfLength: number }
+  | { type: IndicatorEnum.chop; chopLength: number }
   | { type: IndicatorEnum.lw; lwThreshold: number; lwMaxDuration: number }
   | { type: IndicatorEnum.ote; oteLeftBars: number; oteMinLegSize: number }
   | {
@@ -6304,6 +6499,28 @@ export interface UserProfitByHour extends SchemaI {
   paperContext: boolean
   /** Exchange connection the profit was made on. Missing on rows written before 1.101.0. */
   exchangeUUID?: string
+  /**
+   * The part of `profitUsd` that was made in a reporting fiat (EUR on LINK-EUR),
+   * in that fiat, keyed by currency code. A user reporting in that currency is
+   * shown this amount at face value instead of a USD → fiat round trip.
+   * `profitFiatUsd` holds the same part's USD value (already inside
+   * `profitUsd`), so the remainder is `profitUsd - profitFiatUsd[code]`.
+   * Missing on rows written before the field existed.
+   */
+  profitFiat?: Record<string, number>
+  profitFiatUsd?: Record<string, number>
+}
+
+/**
+ * One UTC day's fiat rates (1 unit of currency = `rates[code]` USD), used to
+ * value realized profit at the rate of the day it was made. `day` is the UTC
+ * midnight in ms. Days without a published rate (weekends, holidays) are
+ * stored with the last known one carried forward.
+ */
+export interface FxRateDaySchema extends SchemaI {
+  day: number
+  rates: Record<string, number>
+  source?: string
 }
 
 export const rabbitIndicatorsKey = 'indicatorsActions'
