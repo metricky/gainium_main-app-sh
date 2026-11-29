@@ -107,6 +107,42 @@ export const filledTpAlreadyBookedAsPartial = (p: {
 }
 
 /**
+ * Spec `324`. A restart can find an `open` deal whose take profit FILLED and
+ * whose ledger (`currentBalances`) already holds that fill, e.g. a deal a
+ * whole-position close exited before the bot recorded the close (spec 320).
+ * `closeDeal` must then not move the ledger by the take profit again.
+ *
+ * True when the position the ledger still shows (LONG: `base`; SHORT:
+ * `initialBase - base`, both with queued entry fills, less the partial take
+ * profits in `tpHistory`) is smaller than the take profit's executed quantity
+ * by more than the venue minimum. A lost or unreadable ledger returns false
+ * (close as before).
+ */
+export const filledTpAlreadyInLedger = (p: {
+  tpQty: number
+  tpHistory?: { qty: number }[] | null
+  isLong: boolean
+  ledger?: { base?: number; quote?: number } | null
+  initialBase: number
+  queuedBase: number
+  minAmount: number
+}): boolean => {
+  const tpQty = +p.tpQty
+  if (!(tpQty > 0)) return false
+  const base = Number(p.ledger?.base)
+  const quote = Number(p.ledger?.quote)
+  if (!Number.isFinite(base) || !Number.isFinite(quote)) return false
+  if (base === 0 && quote === 0) return false
+  const sold = (p.tpHistory ?? []).reduce((acc, e) => acc + (+e.qty || 0), 0)
+  const held = p.isLong
+    ? base + (+p.queuedBase || 0)
+    : (+p.initialBase || 0) - (base + (+p.queuedBase || 0))
+  const remaining = held - sold
+  const min = Math.max(+p.minAmount || 0, 0)
+  return Number.isFinite(remaining) && tpQty - remaining > min
+}
+
+/**
  * Spec `293`. What the quote-profit formula of a spot LONG close wrongly books
  * for `unsoldBase` coins the venue refused to sell: it values the deal's base
  * delta at the close price, i.e. as if those coins sold there. They did not —
@@ -124,4 +160,37 @@ export const unsoldBaseProfit = (
   const q = Math.min(+unsoldBase, +baseDelta)
   const v = q * (+price - +avgPrice)
   return q > 0 && Number.isFinite(v) ? v : 0
+}
+
+/**
+ * Spec `316`. What the partial take-profit fills in `tpHistory` realised
+ * against the deal's average cost: `qty × (price − avgPrice)` for a LONG,
+ * mirrored for a SHORT, or the ratio form for a base-profit deal. It is the
+ * same formula the multi-TP / reduce booking uses for one fill. Fees are not
+ * included. Entries with no finite positive qty or price are skipped.
+ */
+export const tpHistoryRealized = (
+  tpHistory: { qty: number; price: number }[] | undefined,
+  avgPrice: number,
+  isLong: boolean,
+  profitBase: boolean,
+): { qty: number; gross: number } => {
+  const avg = +avgPrice
+  if (!(avg > 0)) return { qty: 0, gross: 0 }
+  return (tpHistory ?? []).reduce(
+    (acc, h) => {
+      const qty = +h.qty
+      const price = +h.price
+      if (!(qty > 0) || !(price > 0)) return acc
+      const gross = !profitBase
+        ? isLong
+          ? qty * price - qty * avg
+          : avg * qty - qty * price
+        : isLong
+          ? qty * (price / avg - 1)
+          : qty * (avg / price - 1)
+      return { qty: acc.qty + qty, gross: acc.gross + gross }
+    },
+    { qty: 0, gross: 0 },
+  )
 }

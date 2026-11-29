@@ -1,5 +1,109 @@
 # Changelog
 
+## [1.136.48] - 2026-11-29
+
+### Fixed
+
+- Test harnesses missed two new engine hooks and leaked a shar
+
+## [1.136.47] - 2026-11-29
+
+### Fixed
+
+- A balance check made right after an order is placed or cancelled always reads the exchange again, instead of reusing an answer read before the order (or while it was in flight)
+
+## [1.136.46] - 2026-11-29
+
+### Fixed
+
+- A spot hedge bot's short side could still sell the coins its long side holds: sells placed one after another could each be checked against a balance read before the previous sell, and a sell placed several minutes after the last one was checked only against the stored balance. The check now always reads the balance from the exchange.
+
+## [1.136.45] - 2026-11-29
+
+### Fixed
+
+- A take profit that covers only part of a deal's position, with nothing filled on it, is now resized to the whole position on the next reload instead of waiting for the coverage repair to be enabled for that deal
+
+## [1.136.44] - 2026-11-29
+
+### Fixed
+
+- A bot restart that closed a deal whose take profit was already recorded in the deal's balances no longer applies that take profit a second time. The deal's and the bot's coin and quote results now show the real outcome; the total profit was already right and is unchanged.
+
+## [1.136.43] - 2026-11-29
+
+### Fixed
+
+- Webhook add/reduce funds raised to one lot now says the size the webhook asked for instead of 0
+
+## [1.136.42] - 2026-11-29
+
+### Fixed
+
+- restoreWork now starts retireFinishedDealUnplacedOrders in t
+
+## [1.136.41] - 2026-11-29
+
+### Fixed
+
+- A limit or chasing close that its own filled take-profit overtook no longer leaves the close marked as running on the closed deal
+
+## [1.136.40] - 2026-11-29
+
+### Fixed
+
+- Profit and portfolio charts no longer fail when the account time zone is in the wrong case, an older alias name, or not a zone at all; they use an equivalent zone the database can read, or UTC
+
+## [1.136.39] - 2026-11-29
+
+### Fixed
+
+- A DCA close that sweeps the rest of a partly filled take-profit books the sweep's result and fee once, so a losing close no longer shows a profit.
+- A close's USD profit is valued at the rate of the deal's pair even when the venue reports the take-profit under its own symbol spelling, instead of at a rate of 1.
+
+## [1.136.38] - 2026-11-29
+
+### Fixed
+
+- A restart no longer leaves open a multi take-profit DCA deal whose position was already closed by an indicator, manual or timer close; the deal is closed and its profit booked. Filled targets recorded on a deal are now counted correctly on restart.
+
+## [1.136.37] - 2026-11-29
+
+### Fixed
+
+- An order whose placement response was lost, and that the exchange could not yet describe, is now asked about again a few minutes later: adopted if the exchange has it, otherwise retired and its grid or safety-order level placed again, instead of being held with no exchange order until a later reconcile. The bot log no longer says such an order reached the exchange before the exchange confirmed it.
+
+## [1.136.36] - 2026-11-29
+
+### Fixed
+
+- A Smart or Simple trade whose account balance cannot be read from the exchange now tells the user and stops, instead of staying open with no deal
+
+## [1.136.35] - 2026-11-29
+
+### Fixed
+
+- A safety order refused for insufficient balance is now retried on its own back-off instead of whenever another level is refused, and its 24-hour give-up continues across a bot reload
+
+## [1.136.34] - 2026-11-28
+
+### Fixed
+
+- Cancelling a DCA deal after its take-profit had partly filled now books the profit or loss of the coins already sold on the deal and the bot, instead of 0. The unsold rest is left as it is.
+
+## [1.136.33] - 2026-11-28
+
+### Fixed
+
+- A spot deal's take profit cancelled on the exchange outside the bot is placed again on the next order check, with back-off and a warning when it gives up
+
+## [1.136.32] - 2026-11-28
+
+### Fixed
+
+- Bot lists and API v2 bot lists show each bot's realised profit for today (computed from deals closed and grid trades since midnight in the user's timezone) instead of $0
+- A spot hedge bot's short side no longer sizes its take-profit from everything it sold when it starts: a reduce-funds cross with the long side that its in-memory size had not yet lost was being added back on top, so the close bought the full sold amount instead of the open short
+
 ## [1.136.31] - 2026-11-28
 
 ### Fixed

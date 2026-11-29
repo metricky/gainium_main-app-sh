@@ -131,7 +131,12 @@ import {
   marketClosedLevelKey,
   marketClosedNotice,
   marketClosedRetryDelay,
+  takeDueLevels,
 } from './marketClosedRetry'
+import {
+  BalanceRefusalSpells,
+  balanceRefusalLevelKey,
+} from './balanceRefusalSpell'
 import {
   HeldOutOfBandOrder,
   OutOfBandNotice,
@@ -654,6 +659,21 @@ const unsentOrderMinAgeMs = Number(
  */
 const neverPlacedOrderMinAgeMs = Number(
   process.env.BOT_NEVER_PLACED_ORDER_MIN_AGE_MS ?? 5 * 60 * 1000,
+)
+
+/**
+ * When the placement's response is lost and the venue cannot yet describe the
+ * order, the row is held at `'-1'`. Hyperliquid answers `unknownOid` both for
+ * "no such order" and for "not propagated yet", and that lag is seconds. Asked
+ * again this much later, the same answer is about the order. Spec 319.
+ */
+const unconfirmedPlacementRecheckMs = Number(
+  process.env.BOT_UNCONFIRMED_PLACEMENT_RECHECK_MS ?? 3 * 60 * 1000,
+)
+
+/** Re-checks after a failed lookup before the reconcile path owns it. Spec 319. */
+const unconfirmedPlacementRecheckPasses = Number(
+  process.env.BOT_UNCONFIRMED_PLACEMENT_RECHECK_PASSES ?? 3,
 )
 
 /**
@@ -2341,7 +2361,12 @@ class MainBot<T extends IMainBot> {
 
   /** Hand each queued venue cancel to the engine. Spec 247. */
   protected async flushVenueCanceled(): Promise<void> {
-    const queued = [...(this.venueCanceledOrders?.values() ?? [])]
+    // A level held after a refusal is the retry pass's to send, on its own
+    // back-off. Spec 317.
+    const held = this.marketClosedOrders
+    const queued = [...(this.venueCanceledOrders?.values() ?? [])].filter(
+      (o) => !held?.has(marketClosedLevelKey(o)),
+    )
     this.venueCanceledOrders?.clear()
     if (!queued.length || !this.data) {
       return
@@ -2400,6 +2425,11 @@ class MainBot<T extends IMainBot> {
   >
   /** Per pair: when the user was last told its market is closed. */
   protected marketClosedNoticedAt?: Map<string, number>
+  /**
+   * Per held level: when the retry pass may send it again (its own back-off).
+   * Spec 317.
+   */
+  protected marketClosedDueAt?: Map<string, number>
 
   /**
    * Keep a refused `order` by level and schedule the retry pass, backing off
@@ -2431,15 +2461,26 @@ class MainBot<T extends IMainBot> {
       }
     }
     const delay = marketClosedRetryDelay(attempt)
+    const dueAt = (this.marketClosedDueAt ??= new Map())
     if (!hold) {
       attempts.delete(key)
+      dueAt.delete(key)
       return { attempt, firstAt, delay }
     }
-    ;(this.marketClosedOrders ??= new Map()).set(key, order)
+    const held = (this.marketClosedOrders ??= new Map())
+    held.set(key, order)
+    dueAt.set(key, now + delay)
     this.handleLog(
       `Order ${order.clientOrderId} (${order.typeOrder}) refused, ${why}. Retry in ${Math.round(delay / 60000)} min`,
     )
-    this.scheduleMarketClosedRetry(this.botId, delay)
+    // The bot's one timer goes to the earliest level due, never to this
+    // level's delay alone: that would send every level held longer early.
+    // Spec 317.
+    const next = takeDueLevels(dueAt, held.keys(), now)
+    this.scheduleMarketClosedRetry(
+      this.botId,
+      next.due.length ? 0 : (next.nextDelay ?? delay),
+    )
     return { attempt, firstAt, delay }
   }
 
@@ -2512,6 +2553,7 @@ class MainBot<T extends IMainBot> {
     }
     if (expired) {
       this.marketClosedOrders?.delete(key)
+      this.marketClosedDueAt?.delete(key)
       this.handleLog(
         `Order ${order.clientOrderId} (${order.typeOrder}) refused for balance since ${new Date(spell.firstAt).toISOString()}, giving up on level ${order.ladderLevel ?? order.origPrice}`,
       )
@@ -2551,7 +2593,43 @@ class MainBot<T extends IMainBot> {
     )
   }
 
-  /** One retry pass per bot; the latest refusal sets the wait. Spec 248. */
+  /**
+   * Before a balance refusal is counted: if this bot holds no spell for the
+   * level in memory (a restart or reload since the last refusal), take the
+   * stored one, so the back-off and the 24 h give-up carry on. Spec 317.
+   */
+  protected async resumeBalanceRefusalSpell(order: Order): Promise<void> {
+    const key = balanceRefusalLevelKey(order)
+    if (!key || this.marketClosedAttempts?.has(key)) {
+      return
+    }
+    const stored = await BalanceRefusalSpells.get(this.botId, key)
+    if (stored && !this.marketClosedAttempts?.has(key)) {
+      ;(this.marketClosedAttempts ??= new Map()).set(key, stored)
+    }
+  }
+
+  /**
+   * After a balance refusal is counted: store the level's spell, or drop the
+   * stored one once the bot gave the level up. Spec 317.
+   */
+  protected async persistBalanceRefusalSpell(order: Order): Promise<void> {
+    const key = balanceRefusalLevelKey(order)
+    if (!key) {
+      return
+    }
+    const spell = this.marketClosedAttempts?.get(key)
+    if (spell) {
+      await BalanceRefusalSpells.set(this.botId, key, spell)
+    } else {
+      await BalanceRefusalSpells.del(this.botId, key)
+    }
+  }
+
+  /**
+   * One retry pass per bot, armed to the earliest held level's due time
+   * (spec 317); the latest call sets the wait. Spec 248.
+   */
   @RunWithDelay(
     (botId: string) => `retryMarketClosed-${botId}`,
     (_botId: string, delay: number) => delay,
@@ -2564,10 +2642,33 @@ class MainBot<T extends IMainBot> {
     )
   }
 
-  /** Place every order held for a closed market again. Spec 248. */
-  protected async flushMarketClosed(): Promise<void> {
-    const queued = [...(this.marketClosedOrders?.values() ?? [])]
-    this.marketClosedOrders?.clear()
+  /**
+   * Place every held order whose own back-off has run out again (spec 248,
+   * spec 271); the rest stay held and the timer is re-armed to the earliest
+   * of them. Spec 317.
+   */
+  protected async flushMarketClosed(now = Date.now()): Promise<void> {
+    const held = this.marketClosedOrders
+    if (!held?.size) {
+      return
+    }
+    const { due, nextDelay } = takeDueLevels(
+      this.marketClosedDueAt,
+      held.keys(),
+      now,
+    )
+    const queued: Order[] = []
+    for (const k of due) {
+      const o = held.get(k)
+      held.delete(k)
+      this.marketClosedDueAt?.delete(k)
+      if (o) {
+        queued.push(o)
+      }
+    }
+    if (nextDelay !== null) {
+      this.scheduleMarketClosedRetry(this.botId, nextDelay)
+    }
     if (!queued.length || !this.data) {
       return
     }
@@ -7524,6 +7625,124 @@ class MainBot<T extends IMainBot> {
     return true
   }
 
+  /** Pending re-checks of unconfirmed placements, by client order id. Spec 319. */
+  protected unconfirmedPlacementTimers?: Map<string, NodeJS.Timeout>
+
+  /**
+   * Ask about an unconfirmed placement again later. One timer per order. Spec 319.
+   */
+  protected scheduleUnconfirmedPlacementRecheck(
+    clientOrderId: string,
+    symbol: string,
+    pass = 1,
+  ) {
+    const timers = (this.unconfirmedPlacementTimers ??= new Map())
+    if (timers.has(clientOrderId)) {
+      return
+    }
+    const timer = setTimeout(() => {
+      timers.delete(clientOrderId)
+      this.recheckUnconfirmedPlacement(clientOrderId, symbol, pass).catch((e) =>
+        this.handleWarn(
+          `Cannot re-check order ${clientOrderId}: ${(e as Error)?.message ?? e}`,
+        ),
+      )
+    }, unconfirmedPlacementRecheckMs)
+    timer.unref?.()
+    timers.set(clientOrderId, timer)
+  }
+
+  /**
+   * Re-ask the venue about an order whose placement response was lost and that
+   * the lookup ladder held at `'-1'` because the venue could not yet describe
+   * it. Spec 319.
+   *
+   * - Acknowledged meanwhile (an exchange id, or no longer `NEW`), or gone from
+   *   the map: nothing to do.
+   * - The venue describes it, filled or not: adopted through
+   *   {@link MainBot#_handleUnknownOrder}, which carries every adoption guard.
+   *   An order the venue has is never written off.
+   * - The venue definitively does not have it, minutes after it was sent:
+   *   retired as CANCELED, its client id recorded as spent (spec 221), and the
+   *   level handed to the engine to place again under a new id (spec 247).
+   *   Only for an order the engine does place again; any other is left to the
+   *   reconcile path as before.
+   * - Anything else is not an answer: asked again, then left to reconcile.
+   */
+  protected async recheckUnconfirmedPlacement(
+    clientOrderId: string,
+    symbol: string,
+    pass = 1,
+    now = +new Date(),
+  ): Promise<void> {
+    const unconfirmed = () => {
+      const o = this.getOrderFromMap(clientOrderId)
+      return o && o.orderId === noExchangeOrderId && o.status === 'NEW'
+        ? o
+        : undefined
+    }
+    if (
+      !this.data ||
+      !this.exchange ||
+      (this.data.status !== BotStatusEnum.open &&
+        this.data.status !== BotStatusEnum.range) ||
+      !this.shouldProceed() ||
+      !unconfirmed() ||
+      this.unknownOrderInFlight?.has(clientOrderId)
+    ) {
+      return
+    }
+    const request = await this.exchange.getOrder({
+      symbol,
+      newClientOrderId: clientOrderId,
+      since: placementTimeHint(unconfirmed()),
+    })
+    const order = unconfirmed()
+    if (!order) {
+      return
+    }
+    if (request.status === StatusEnum.ok) {
+      this.handleLog(
+        `Order ${clientOrderId} is now known to ${this.data.exchange} (${request.data?.status}) — adopting it`,
+      )
+      await this._handleUnknownOrder(clientOrderId, symbol, false)
+      return
+    }
+    if (
+      isDefinitiveOrderNotFound(request, this.data.exchange) &&
+      isRetirableNeverPlacedOrder(order, now, unconfirmedPlacementRecheckMs) &&
+      this.replacesVenueCancel(order)
+    ) {
+      // On a copy: the settle stamps the status it finds. A fill it finds is
+      // not a level to place again, so that order stays for reconcile.
+      const retired = { ...order }
+      if (
+        !(await this.settleWriteOffFromVenueFills(retired)) ||
+        retired.status !== 'CANCELED' ||
+        +retired.executedQty > 0 ||
+        !unconfirmed()
+      ) {
+        return
+      }
+      this.handleLog(
+        `Order ${clientOrderId} was never confirmed and ${this.data.exchange} still does not have it (${request.reason}) — retiring it as CANCELED and placing the level again`,
+      )
+      this.deleteOrder(clientOrderId)
+      this.updateOrderOnDb(retired)
+      this.noteWrittenOffClientOrderId(clientOrderId)
+      ;(this.venueCanceledOrders ??= new Map()).set(clientOrderId, retired)
+      this.scheduleVenueCanceled(this.botId)
+      return
+    }
+    if (pass < unconfirmedPlacementRecheckPasses) {
+      this.scheduleUnconfirmedPlacementRecheck(clientOrderId, symbol, pass + 1)
+      return
+    }
+    this.handleWarn(
+      `Order ${clientOrderId} is still unconfirmed after ${pass} re-check(s) (${request.reason}) — leaving it to the reconcile path`,
+    )
+  }
+
   /**
    * Update order information previously return as 'unknown order' error <br />
    *
@@ -8931,7 +9150,7 @@ class MainBot<T extends IMainBot> {
             : null
         let order = await this.convertExecutionReportToOrder(msg, true)
         if (!order) {
-          this.handleDebug(`${orderId} not found in orders and in DB`)
+          this.handleLog(`${orderId} not found in orders and in DB`)
           return next()
         }
         this.handleLog(
@@ -9319,7 +9538,18 @@ class MainBot<T extends IMainBot> {
       QUANT_RULES_RETRY_BACKOFF_MS +
       Math.floor(Math.random() * QUANT_RULES_RETRY_JITTER_MS)
     if (afterCooldown > spell.delay) {
-      this.scheduleMarketClosedRetry(this.botId, afterCooldown)
+      const now = Date.now()
+      const dueAt = (this.marketClosedDueAt ??= new Map())
+      dueAt.set(marketClosedLevelKey(order), now + afterCooldown)
+      const next = takeDueLevels(
+        dueAt,
+        this.marketClosedOrders?.keys() ?? [],
+        now,
+      )
+      this.scheduleMarketClosedRetry(
+        this.botId,
+        next.due.length ? 0 : (next.nextDelay ?? afterCooldown),
+      )
     }
   }
 
@@ -11901,11 +12131,27 @@ class MainBot<T extends IMainBot> {
             // and the ladder recorded CANCELED itself.
             const stillHeld = this.getOrderFromMap(order.clientOrderId)
             if (settled || stillHeld) {
-              this.handleLog(
-                `Order ${order.clientOrderId} DID reach ${this.data.exchange} despite the failed response — keeping it instead of cancelling it`,
-              )
+              const kept = settled ?? stillHeld
+              // Only the venue gives an order an exchange id. Spec 319.
+              if (kept && kept.orderId !== noExchangeOrderId) {
+                this.handleLog(
+                  `Order ${order.clientOrderId} DID reach ${this.data.exchange} despite the failed response — keeping it instead of cancelling it`,
+                )
+              } else if (stillHeld) {
+                this.handleWarn(
+                  `Order ${order.clientOrderId} is held unconfirmed: ${this.data.exchange} could not describe it yet — re-checking in ${Math.round(unconfirmedPlacementRecheckMs / 1000)}s`,
+                )
+                this.scheduleUnconfirmedPlacementRecheck(
+                  order.clientOrderId,
+                  order.symbol,
+                )
+              } else {
+                this.handleLog(
+                  `Order ${order.clientOrderId} is not on ${this.data.exchange} — written off as ${kept?.status}`,
+                )
+              }
               this.endMethod(_id)
-              return settled ?? stillHeld
+              return kept
             }
           }
           // Spec 206. `stop()` replaces `this.orders` with an empty map, and a
@@ -12010,7 +12256,9 @@ class MainBot<T extends IMainBot> {
                 heldFundsShortCircuit) &&
               this.isErrorNotEnoughBalance(`${request.reason ?? ''}`)
             ) {
+              await this.resumeBalanceRefusalSpell(order)
               this.noteBalanceRefusal(order)
+              await this.persistBalanceRefusalSpell(order)
             }
           }
           // Every other venue refusal lands here — min-notional, price band,

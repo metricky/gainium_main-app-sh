@@ -248,7 +248,11 @@ import {
   shapePairGross,
   type PairGross,
 } from './pairStats'
-import { grossEntryVolume, resolveBaseOrderQty } from './dca/baseOrderQty'
+import {
+  grossEntryVolume,
+  resolveBaseOrderQty,
+  sizeStillHoldsReduceFunds,
+} from './dca/baseOrderQty'
 import { bookReduceFundsFill } from './dca/reduceFundsFill'
 import { sweepBaseFeesPaid } from './dca/sweepBaseFee'
 import { executedFillQty } from './dca/executedFill'
@@ -450,7 +454,10 @@ import {
   type PositionReconcileVerdict,
   type VenuePositionProbe,
 } from './dca/positionReconcile'
-import { shouldRearmTpTargets } from './dca/multiTpCompletion'
+import {
+  multiTargetDealExited,
+  shouldRearmTpTargets,
+} from './dca/multiTpCompletion'
 import {
   closesWholePositionOnlyBelowMinimum,
   isPartialCloseOfSharedPosition,
@@ -561,7 +568,9 @@ import {
 import {
   classifyCloseSweepShortfall,
   filledTpAlreadyBookedAsPartial,
+  filledTpAlreadyInLedger,
   lockedRemainderMessage,
+  tpHistoryRealized,
   unsoldBaseProfit,
   unsoldRemainderMessage,
 } from './dca/closeSweepShortfall'
@@ -1249,6 +1258,12 @@ function createDCABotHelper<
     entryTriggerPrice?: Map<string, number>
     /** Spec 242 — resting take-profit expiry timers, per deal. */
     restingTpTimers?: Map<string, NodeJS.Timeout>
+    /**
+     * Spec 316 §4.4 — what a cancel credited for a deal's partial take-profit,
+     * held only while the cancel's close runs. `closeDeal` reverses it if a
+     * take-profit fills in that window and books the whole deal.
+     */
+    cancelTpCredited?: Map<string, { total: number; totalUsd: number }>
     /** Spec 242 §4.5 — split closes in progress, per deal. */
     splitCloses?: Map<
       string,
@@ -2324,7 +2339,7 @@ function createDCABotHelper<
             [this.botId, dealId],
             'missing take profit',
           )
-          this.handleLog(
+          this.handleWarn(
             `Missing TP | deal ${dealId} (${live.deal.symbol.symbol}) still has no take profit after ${attempt} re-sends, not re-sending again`,
           )
           this.checkGivenUpTpShortfall(dealId)
@@ -4282,6 +4297,58 @@ function createDCABotHelper<
     }
 
     /**
+     * Spec 316. The profit a deal's `tpHistory` fills realised, for a cancel:
+     * gross from `tpHistoryRealized`, and the fee of the sold part. That fee
+     * is the full fee of the take-profit rows that made the fills plus the sold
+     * share of the entry rows' fees. It is read by `getCommDeal` from the same
+     * executed FILLED/CANCELED rows `closeDeal` books from. Nothing when the
+     * history is empty.
+     */
+    async cancelledTpBooking(deal: ExcludeDoc<Deal>) {
+      if (!(deal.tpHistory ?? []).some((h) => +h.qty > 0 && +h.price > 0)) {
+        return
+      }
+      const profitBase = !!(await this.profitBase(deal))
+      const { qty, gross } = tpHistoryRealized(
+        deal.tpHistory,
+        deal.avgPrice,
+        !!this.isLong,
+        profitBase,
+      )
+      if (!(qty > 0) || !Number.isFinite(gross)) return
+      const tpIds = new Set((deal.tpHistory ?? []).map((h) => h.id))
+      const rows = this.getOrdersByStatusAndDealId({
+        dealId: `${deal._id}`,
+        status: ['FILLED', 'CANCELED'],
+      }).filter(
+        (o) =>
+          +o.executedQty > 0 &&
+          ![
+            TypeOrderEnum.br,
+            TypeOrderEnum.rebalance,
+            TypeOrderEnum.funding,
+          ].includes(o.typeOrder),
+      )
+      const entrySide = this.isLong ? OrderSideEnum.buy : OrderSideEnum.sell
+      const tpRows = rows.filter((o) => tpIds.has(o.clientOrderId))
+      const entryRows = rows.filter(
+        (o) => !tpIds.has(o.clientOrderId) && o.side === entrySide,
+      )
+      const entryQty = entryRows.reduce((a, o) => a + +o.executedQty, 0)
+      const soldShare = entryQty > 0 ? Math.min(1, qty / entryQty) : 0
+      const fee =
+        (tpRows.length ? await this.getCommDeal(deal, tpRows) : 0) +
+        (entryRows.length
+          ? (await this.getCommDeal(deal, entryRows)) * soldShare
+          : 0)
+      const rate = await this.getUsdRate(deal.symbol.symbol)
+      return {
+        gross,
+        grossUsd: gross * (!profitBase ? 1 : deal.lastPrice) * rate,
+        fee: Number.isFinite(fee) ? fee : 0,
+      }
+    }
+    /**
      * The deal's total fee, in the deal's profit currency.
      *
      * Per order this prefers the fee the VENUE reported over the
@@ -4520,6 +4587,13 @@ function createDCABotHelper<
        * left out, the liquidation branch books as it always has.
        */
       externalCloseFee?: number,
+      /**
+       * Spec `324`. Only `restoreWork` passes this: the deal's ledger
+       * (`currentBalances`) already holds `tpOrder`'s own fill, so the close
+       * does not move the ledger by it a second time. Partial take profits in
+       * `tpHistory` are still applied. Live closes leave it out.
+       */
+      tpFillInLedger?: boolean,
     ) {
       const _id = this.startMethod('closeDeal')
       let stop = false
@@ -4543,7 +4617,9 @@ function createDCABotHelper<
         findDeal &&
         (findDeal.deal.status === DCADealStatusEnum.open ||
           (findDeal.deal.status === DCADealStatusEnum.canceled &&
-            !findDeal.deal.profit.total &&
+            (!findDeal.deal.profit.total ||
+              // Spec 316 §4.4: the cancel's own tpHistory credit, reversed below.
+              !!this.cancelTpCredited?.has(dealId)) &&
             tpOrder)) &&
         this.data &&
         this.orders &&
@@ -4555,7 +4631,10 @@ function createDCABotHelper<
         if (tpOrder) {
           this.handleLog('TP order FILLED')
           this.pendingClose.add(dealId)
-          const fee = await this.getUserFee(tpOrder.symbol)
+          // Spec `260` §4.3: the row's symbol can be the venue spelling.
+          const fee = await this.getUserFee(
+            findDeal.deal.symbol?.symbol || tpOrder.symbol,
+          )
           const orderPrice = parseFloat(tpOrder.price)
           const orderQty = parseFloat(tpOrder.executedQty)
           const filledTp = (findDeal.deal.tpHistory ?? []).filter(
@@ -4596,6 +4675,11 @@ function createDCABotHelper<
             (orderPrice * orderQty +
               filledTp.reduce((acc, d) => acc + d.qty * d.price, 0)) /
             qty
+          // Spec `324`: what this close still has to move the ledger by.
+          const ledgerQty = tpFillInLedger ? qty - orderQty : qty
+          const ledgerValue = tpFillInLedger
+            ? qty * price - orderQty * orderPrice
+            : qty * price
 
           // Spec `157`. A take-profit that closed only part of the position
           // leaves the rest to the market sweep below, and that sweep used to
@@ -4615,7 +4699,7 @@ function createDCABotHelper<
           const preBase =
             (preLedger?.base ?? NaN) +
             preQueued.base +
-            qty * (tpOrder.side === OrderSideEnum.buy ? 1 : -1)
+            ledgerQty * (tpOrder.side === OrderSideEnum.buy ? 1 : -1)
           const preRemainder = this.isLong
             ? preBase
             : findDeal.deal.initialBalances.base - preBase
@@ -4868,13 +4952,34 @@ function createDCABotHelper<
           findDeal.deal.currentBalances = {
             base:
               findDeal.deal.currentBalances.base +
-              qty * (tpOrder.side === OrderSideEnum.buy ? 1 : -1),
+              ledgerQty * (tpOrder.side === OrderSideEnum.buy ? 1 : -1),
             quote:
               findDeal.deal.currentBalances.quote +
-              qty * price * (tpOrder.side === OrderSideEnum.sell ? 1 : -1),
+              ledgerValue * (tpOrder.side === OrderSideEnum.sell ? 1 : -1),
           }
           findDeal.deal.updateTime = tpOrder.updateTime
           this.settleShortCloseCarry(findDeal, tpOrder)
+          // Spec `260` §4.3: rates are looked up by the deal's pair. The
+          // take-profit row carries whatever symbol the venue's stream wrote
+          // onto it, which `getExchangeInfo` may not know — and a miss there
+          // is a silent rate of 1.
+          const dealPair = findDeal.deal.symbol?.symbol || tpOrder.symbol
+          // Spec `260` §4.1/§4.2: a remainder sweep sent above and already
+          // filled is booked by `sellRemainder` below, against
+          // `deal.avgPrice`. So the coins it sold are valued here at that same
+          // price, not at the take-profit's, and its fee is not taken a second
+          // time there when the rows read here already carry it.
+          const sweptOrder =
+            sweep && sweep.result && typeof sweep.result === 'object'
+              ? sweep.result
+              : undefined
+          const sweepFeeInClose =
+            !!sweptOrder &&
+            dealOrders.some((o) => o.clientOrderId === sweptOrder.clientOrderId)
+          const heldBaseMark =
+            sweptOrder && this.isLong
+              ? findDeal.deal.avgPrice
+              : findDeal.deal.lastPrice
           // A DCA deal's commission covers the same orders as `feePaid`
           // below: `total` is measured from balances that include a
           // part-filled, then cancelled order's fill, so its fee is charged
@@ -4916,10 +5021,10 @@ function createDCABotHelper<
             }
             const { baseAsset, quoteAsset } = findDeal.deal.symbol ?? {}
             if (asset === baseAsset) {
-              return this.getUsdRate(tpOrder.symbol, 'base')
+              return this.getUsdRate(dealPair, 'base')
             }
             if (asset === quoteAsset) {
-              return this.getUsdRate(tpOrder.symbol, 'quote')
+              return this.getUsdRate(dealPair, 'quote')
             }
             if (!cachedPrices) {
               const pricesResult = await this.exchange?.getAllPrices(true)
@@ -5024,7 +5129,7 @@ function createDCABotHelper<
                   (this.combo ? findDeal.deal.profit.total : 0)) +
                 (findDeal.deal.currentBalances.base -
                   findDeal.deal.initialBalances.base) *
-                  findDeal.deal.lastPrice
+                  heldBaseMark
               : findDeal.deal.currentBalances.base -
                 (findDeal.deal.initialBalances.base +
                   (this.combo ? findDeal.deal.profit.total : 0)) +
@@ -5044,7 +5149,7 @@ function createDCABotHelper<
                   findDeal.deal.avgPrice,
                 )
               : 0)
-          const rate = await this.getUsdRate(tpOrder.symbol)
+          const rate = await this.getUsdRate(dealPair)
           // Spec 014 §2.2: an off-pair fee's USD value moves totalUsd only —
           // total/pureBase/pureQuote above are unaffected (native currencies,
           // and the fee was never booked to base/quote for these legs).
@@ -5067,6 +5172,23 @@ function createDCABotHelper<
           const usdUpdate = this.combo
             ? findDeal.deal.profit.totalUsd
             : totalUsd
+          // Spec 316 §4.4: this close books the whole deal, `tpHistory`
+          // included, so take back what the cancel already credited for it.
+          const cancelCredit = this.cancelTpCredited?.get(dealId)
+          if (cancelCredit) {
+            this.cancelTpCredited?.delete(dealId)
+            this.data.profit.total -= cancelCredit.total
+            this.data.profit.totalUsd -= cancelCredit.totalUsd
+            this.saveProfitToDb(
+              -cancelCredit.totalUsd,
+              findDeal.deal.closeTime ?? +new Date(),
+              fiatPartFromUsd(
+                findDeal.deal.symbol.quoteAsset,
+                -cancelCredit.totalUsd,
+                rate,
+              ),
+            )
+          }
           this.saveProfitToDb(
             usdUpdate,
             findDeal.deal.closeTime ?? +new Date(),
@@ -5224,7 +5346,9 @@ function createDCABotHelper<
               undefined,
               true,
               false,
-              sweep ? { result: sweep.result } : undefined,
+              sweep
+                ? { result: sweep.result, feeBooked: sweepFeeInClose }
+                : undefined,
             )
           }
           stop = await this.processDealClose(
@@ -6622,12 +6746,20 @@ function createDCABotHelper<
             this.saveDeal(deal, {
               closeTime: +new Date(),
               stats: deal.deal.stats,
+              // Spec 322 — the close is over; clear any state written after
+              // closeDeal's own cleanup.
+              closeExecution: null,
+              executionSplit: null,
             })
           } else {
             this.saveDeal(deal, {
               closeTime: +new Date(),
+              closeExecution: null,
+              executionSplit: null,
             })
           }
+          deal.deal.closeExecution = null
+          deal.deal.executionSplit = null
 
           if (this.shouldProceed()) {
             this.botEventDb.createData({
@@ -9910,10 +10042,28 @@ function createDCABotHelper<
         // stays visible on the deal but is counted nowhere. A deal that never
         // traded has zero here, so the ordinary cancel is unaffected.
         const realized = findDeal.deal.profit
+        const carried = !!(realized.total || realized.totalUsd)
+        // Spec 316: a DCA deal keeps its partial take-profit fills in
+        // `tpHistory` (spec 212), and only `closeDeal` books them. A cancel
+        // never gets there, so book the sold part here. Nothing is sold or
+        // placed: the unsold rest stays at cost, outside the profit.
+        const tpBooking =
+          this.data && !this.combo
+            ? await this.cancelledTpBooking(findDeal.deal)
+            : undefined
+        if (tpBooking) {
+          realized.total += tpBooking.gross
+          realized.totalUsd += tpBooking.grossUsd
+        }
         if (this.data && (realized.total || realized.totalUsd)) {
           const profitBase = await this.profitBase(findDeal.deal)
           const rate = await this.getUsdRate(findDeal.deal.symbol.symbol)
-          const commDeal = await this.getCommDeal(findDeal.deal)
+          // A deal that carried no profit before books only its sold part's
+          // fee; one that did keeps the fee it has always been charged.
+          const commDeal =
+            !carried && tpBooking
+              ? tpBooking.fee
+              : await this.getCommDeal(findDeal.deal)
           const commUsd =
             commDeal * (!profitBase ? 1 : findDeal.deal.lastPrice) * rate
           realized.total -= commDeal
@@ -9937,6 +10087,12 @@ function createDCABotHelper<
           )
           this.updateData({ profit: this.data.profit })
           this.emit('bot settings update', { profit: this.data.profit })
+          if (!carried && tpBooking) {
+            ;(this.cancelTpCredited ??= new Map()).set(dealId, {
+              total: realized.total,
+              totalUsd: realized.totalUsd,
+            })
+          }
         }
         this.saveDeal(findDeal, {
           status,
@@ -9958,6 +10114,8 @@ function createDCABotHelper<
           reopen,
           closeType !== CloseDCATypeEnum.leave,
         )
+        // The deal has left memory; no `closeDeal` can reach it now.
+        this.cancelTpCredited?.delete(dealId)
         if (stop) {
           this.endMethod(_id)
           return this.stop()
@@ -10236,6 +10394,12 @@ function createDCABotHelper<
               // the end of the terminal-refusal branch.
               let realFeeFateUnconfirmed = false
               if (await this.closeSupersededByFill(dealId, sweptFilledTp)) {
+                // Spec 322 — this close is over before it started: drop the
+                // state its limit block just created, or the closed deal
+                // keeps it.
+                if (this.closeExecutionContext?.delete(dealId)) {
+                  this.persistExecutionState(dealId)
+                }
                 if (fastClose) {
                   await closeBuy()
                 }
@@ -11479,7 +11643,16 @@ function createDCABotHelper<
        * - `{ result }`: the sweep was already sent; book this answer instead
        *   of sending a second one.
        */
-      sweep?: 'send' | { result: Order | string | void },
+      sweep?:
+        | 'send'
+        | {
+            result: Order | string | void
+            /**
+             * Spec `260` §4.2: the caller already booked this order's fee
+             * from its row; book none here.
+             */
+            feeBooked?: boolean
+          },
     ): Promise<{ result: Order | string | void; qty: number } | void> {
       if (
         this.data?.settings.type === DCATypeEnum.terminal &&
@@ -11725,6 +11898,11 @@ function createDCABotHelper<
                 ? 0
                 : 1
               : 0
+            // Spec `260` §4.4: this sale's own share of pureBase/pureQuote is
+            // what it moved the ledger by. Measuring the whole ledger against
+            // what earlier bookings already counted re-adds every fee they
+            // subtracted.
+            const ledgerBefore = { ...dealData.currentBalances }
             dealData.currentBalances = updateBalances
               ? {
                   base:
@@ -11741,31 +11919,37 @@ function createDCABotHelper<
                       (sellNotByOrder ? 0 : long ? 1 : -1),
                 }
               : dealData.currentBalances
-            const fee = (await this.profitBase(dealData))
-              ? (qty * _fee.maker * (sellNotByOrder ? 0 : 1) +
-                  srQty * _fee.taker) *
-                _fee.maker
-              : qty * orderPrice * _fee.maker * (sellNotByOrder ? 0 : 1) +
-                srQty * srPrice * _fee.taker
+            const feeInBaseUnits = await this.profitBase(dealData)
+            const fee =
+              typeof sweep === 'object' && sweep.feeBooked
+                ? 0
+                : feeInBaseUnits
+                  ? (qty * _fee.maker * (sellNotByOrder ? 0 : 1) +
+                      srQty * _fee.taker) *
+                    _fee.maker
+                  : qty * orderPrice * _fee.maker * (sellNotByOrder ? 0 : 1) +
+                    srQty * srPrice * _fee.taker
+            // Spec `260` §4.4: `fee` is an amount (in base when profit is
+            // kept in base, else in quote), not a rate.
+            const feeAsBase = feeInBaseUnits
+              ? fee
+              : srPrice > 0
+                ? fee / srPrice
+                : 0
+            const feeAsQuote = feeInBaseUnits ? fee * srPrice : fee
             const feeBase =
               result.side === OrderSideEnum.buy || (this.futures && this.coinm)
-                ? +result.executedQty * (fee ?? 0)
+                ? feeAsBase
                 : 0
             const feeQuote =
               result.side === OrderSideEnum.sell ||
               (this.futures && !this.coinm)
-                ? +result.executedQty * +result.price * (fee ?? 0)
+                ? feeAsQuote
                 : 0
             const pureQuote =
-              dealData.currentBalances.quote -
-              (dealData.initialBalances.quote +
-                (dealData.profit.pureQuote ?? 0)) -
-              feeQuote
+              dealData.currentBalances.quote - ledgerBefore.quote - feeQuote
             const pureBase =
-              dealData.currentBalances.base -
-              (dealData.initialBalances.base +
-                (dealData.profit.pureBase ?? 0)) -
-              feeBase
+              dealData.currentBalances.base - ledgerBefore.base - feeBase
             const total =
               (!(await this.profitBase(findDeal?.deal))
                 ? srQty * srPrice -
@@ -17134,13 +17318,63 @@ function createDCABotHelper<
           continue
         }
         this.handleWarn(tpCoverageDriftWarn({ dealId, symbol, verdict }))
-        if (!tpRepairAllows(tpCoverageRepairScope, dealId)) {
+        // The take profit is gone from the venue (cancelled or expired outside
+        // the bot, its cancel report never applied) and nothing rests that a
+        // correction would cancel. Placing one is the same re-send a refused
+        // take profit gets, not the cancel-and-re-arm the flag exists to hold
+        // back, so it does not wait for BOT_TP_COVERAGE_REPAIR: sized from the
+        // deal's own position, backed off, given up on with a warning. Spot
+        // only, like that re-send (a futures take profit is reduce-only).
+        if (
+          !this.futures &&
+          !verdict.staleTps.length &&
+          !confirmed.some(
+            (o) => o.status === 'NEW' || o.status === 'PARTIALLY_FILLED',
+          ) &&
+          !this.restingTakeProfits(dealId).length
+        ) {
+          await this.noteTpCoverageAfterPlacement(dealId)
+          continue
+        }
+        // Spec 325. ONE healthy `NEW` take profit, nothing filled on it, too
+        // small for the position: the re-arm below is the upward re-size
+        // `placeOrders` already makes on every safety-order fill (it cancels
+        // that one order with `promotePartialToFilled: false`, then sends the
+        // bigger one), so it does not wait for BOT_TP_COVERAGE_REPAIR either.
+        // The flag still holds back what it was written for: cancelling a
+        // PARTIALLY_FILLED take profit (`staleTps`) and touching an `over`
+        // deal. Exactly one order, on the venue AND in the bot's own book,
+        // because `placeOrders` resizes only the first one it finds — with two
+        // resting, or one the bot does not know about, it would stack.
+        const restingLocal = this.restingTakeProfits(dealId)
+        const liveConfirmed = confirmed.filter(
+          (o) => o.status === 'NEW' || o.status === 'PARTIALLY_FILLED',
+        )
+        const undersizedNewOnly =
+          verdict.state === 'under' &&
+          verdict.rearm &&
+          !verdict.staleTps.length &&
+          liveConfirmed.length === 1 &&
+          liveConfirmed[0].status === 'NEW' &&
+          !(parseFloat(`${liveConfirmed[0].executedQty}`) > 0) &&
+          restingLocal.length === 1 &&
+          restingLocal[0].status === 'NEW' &&
+          restingLocal[0].clientOrderId === liveConfirmed[0].clientOrderId
+        if (
+          !undersizedNewOnly &&
+          !tpRepairAllows(tpCoverageRepairScope, dealId)
+        ) {
           // The whole point of the flag. Say so once, with what WOULD happen,
           // so the log is enough for an operator to decide on — and say WHICH
           // reason applies (spec 016 §4.4): a fleet that is not armed at all
           // and a deal deliberately left out of a scoped run are different
           // operational situations.
-          const would = `cancel ${verdict.staleTps.length} stale take-profit(s) and re-arm`
+          // Only a partly filled take profit or an over-covered deal reaches
+          // here (spec 325): an undersized NEW one re-arms without the flag.
+          const would =
+            verdict.state === 'over'
+              ? `correct an over-covered deal (${verdict.staleTps.length} partly filled take-profit(s) to cancel)`
+              : `cancel ${verdict.staleTps.length} partly filled take-profit(s) and re-arm`
           this.handleLog(
             tpCoverageRepairScope.kind === 'deals'
               ? `tp-coverage drift | deal ${dealId} left as is — outside the armed scope ` +
@@ -18430,9 +18664,10 @@ function createDCABotHelper<
           const settings = await this.getAggregatedSettings(d.deal)
           let skip = false
           if (settings.useMultiSl) {
+            // `tpSlTargetFilled` holds target uuids (`order.tpSlTarget`).
             const filledSl = new Set(
               d.deal.tpSlTargetFilled?.filter((sl) =>
-                settings.multiSl?.map((s) => s.target).includes(sl),
+                settings.multiSl?.map((s) => s.uuid).includes(sl),
               ) ?? [],
             )
             findFilledTp.forEach(
@@ -18445,7 +18680,7 @@ function createDCABotHelper<
           if (settings.useMultiTp) {
             const filledTp = new Set(
               d.deal.tpSlTargetFilled?.filter((tp) =>
-                settings.multiTp?.map((t) => t.target).includes(tp),
+                settings.multiTp?.map((t) => t.uuid).includes(tp),
               ) ?? [],
             )
             findFilledTp.forEach(
@@ -18453,6 +18688,47 @@ function createDCABotHelper<
             )
             if (filledTp.size < (settings.multiTp?.length ?? 0)) {
               skip = true
+            }
+          }
+          // Spec `320`. Counting targets misses a deal its closes already
+          // exited: a whole-position close carries no target, and
+          // `processFilledOrder` closes the deal on it. Without this the deal
+          // stayed open with nothing left, re-refusing a take profit forever.
+          if (
+            skip &&
+            (settings.useMultiTp || settings.useMultiSl) &&
+            findFilledTp.length
+          ) {
+            const entrySide = this.isLong ? 'BUY' : 'SELL'
+            const filledEntryQty = this.getOrdersByStatusAndDealId({
+              status: 'FILLED',
+              dealId: `${d.deal._id}`,
+            })
+              .filter(
+                (o) =>
+                  (o.typeOrder === TypeOrderEnum.dealStart ||
+                    o.typeOrder === TypeOrderEnum.dealRegular) &&
+                  !o.reduceFundsId &&
+                  o.side === entrySide,
+              )
+              .reduce(
+                (acc, o) => acc + (parseFloat(`${o.executedQty}`) || 0),
+                0,
+              )
+            const wholeClose = findFilledTp.find((f) => !f.tpSlTarget)
+            if (
+              multiTargetDealExited({
+                filledCloses: findFilledTp,
+                filledEntryQty,
+              }) &&
+              !(wholeClose && this.underfilledTpQty(wholeClose) > 0)
+            ) {
+              skip = false
+              this.handleLog(
+                `Deal ${d.deal._id}: filled closes ${findFilledTp
+                  .map((f) => f.clientOrderId)
+                  .join(', ')} exited the position, closing it although not every target filled`,
+              )
             }
           }
           if (!settings.useMultiTp && !settings.useMultiSl) {
@@ -18518,12 +18794,35 @@ function createDCABotHelper<
               this.handleLog(
                 `No profit in deal, process full close for ${d.deal._id}`,
               )
+              const latestTp = [...findFilledTp].sort(
+                (a, b) => b.updateTime - a.updateTime,
+              )[0]
+              // Spec `324`: a fill the ledger already holds is not booked twice.
+              const tpFillInLedger = filledTpAlreadyInLedger({
+                tpQty: +latestTp.executedQty,
+                tpHistory: (d.deal.tpHistory ?? []).filter(
+                  (h) => h.id !== latestTp.clientOrderId,
+                ),
+                isLong: this.isLong,
+                ledger: d.deal.currentBalances,
+                initialBase: d.deal.initialBalances?.base ?? NaN,
+                queuedBase: this.queuedEntryFills(`${d.deal._id}`).base,
+                minAmount:
+                  (await this.getExchangeInfo(d.deal.symbol.symbol))?.baseAsset
+                    ?.minAmount ?? Infinity,
+              })
+              if (tpFillInLedger) {
+                this.handleLog(
+                  `Deal ${d.deal._id} ledger already holds TP ${latestTp.clientOrderId}, closing without booking it again`,
+                )
+              }
               this.closeDeal(
                 this.botId,
                 `${d.deal._id}`,
-                [...findFilledTp].sort(
-                  (a, b) => b.updateTime - a.updateTime,
-                )[0],
+                latestTp,
+                undefined,
+                undefined,
+                tpFillInLedger,
               )
             }
             continue
@@ -21963,13 +22262,32 @@ function createDCABotHelper<
             this.handleDebug(
               `Cannot read balance, wont open new deal ${symbol}`,
             )
-            await refuseManual(
-              'the account balance could not be read from the exchange, please try again',
-            )
+            // Spec 318: a terminal trade is a one-shot with no next cycle — a
+            // re-arm leaves it `open` with no deal, holding its credits and
+            // listed nowhere. Tell the user why and stop it, as the shortfall
+            // and exchange-minimum refusals below do. Still not "not enough
+            // balance": the balance was not read.
+            const terminal = settings.type === DCATypeEnum.terminal
+            if (terminal) {
+              await this.reportUserRefusal(
+                manualNewDealNotOpenedMessage(
+                  symbol,
+                  'the account balance could not be read from the exchange, so the trade was stopped. Check the exchange connection and API key, then start the trade again',
+                ),
+                symbol,
+              )
+            } else {
+              await refuseManual(
+                'the account balance could not be read from the exchange, please try again',
+              )
+            }
             this.endMethod(_id)
             this.resetPending(this.botId, symbol)
             if (cbIfNotOpened) {
               cbIfNotOpened()
+            }
+            if (terminal) {
+              this.stop()
             }
             return
           }
@@ -23814,7 +24132,17 @@ function createDCABotHelper<
             Number.isFinite(heldEntry) &&
             +(findDeal?.deal.currentBalances.base ?? 0) > 0
               ? heldEntry
-              : grossEntryVolume(dealSize, reduceFundsBase),
+              : // Spec `314`: a size that is still the rows' sum has not
+                // lost the reduce-funds yet (a hedge leg's cross, on start),
+                // so adding them back would count them twice.
+                sizeStillHoldsReduceFunds({
+                    boFromOrder,
+                    filledQty,
+                    dealSize,
+                    reduceFundsBase,
+                  })
+                ? dealSize
+                : grossEntryVolume(dealSize, reduceFundsBase),
           heldEntry,
           floor: (n) => this.math.round(n, precision, !this.futures),
         })
@@ -25836,7 +26164,7 @@ function createDCABotHelper<
     /**
      * Core spec 261 §3.3. A short leg's base or safety SELL that only the
      * long leg's coins would cover is refused as not enough balance. Decided
-     * on stored balances, confirmed against a live read before refusing; an
+     * on a live balance read (§3.8), never on the stored row; an
      * unreadable balance or long-leg read sends the order (the venue decides,
      * as before). Spec 044 deals (stamped or carrying an action) are skipped.
      */
@@ -25870,26 +26198,19 @@ function createDCABotHelper<
         return null
       }
       const qty = +order.origQty
-      // §3.7: sells this check passed that a balance may not show yet. The
-      // stored balance can lag a sell by as long as the user stream takes, so
-      // while any short sell is recent it is not trusted to pass one: the
-      // live read decides. Decide and reserve with no await after the read,
-      // so sells checked together (a deal's base + safety burst) share one
-      // spare.
-      const stored = await this.checkAssets(true, false, true)
-      const storedFree = stored?.get(asset)?.free
-      if (storedFree === undefined) {
-        return null
-      }
-      if (
-        !this.hedgeShortRecent(asset) &&
-        hedgeShortSellFits({ freeBase: storedFree, heldByLong: held, qty }).fits
-      ) {
-        this.reserveHedgeShortSell(order, asset, qty)
-        return null
-      }
+      // §3.7: sells this check passed that a balance may not show yet are
+      // reserved; decide and reserve with no await after the read, so sells
+      // checked together (a deal's base + safety burst) share one spare.
+      // §3.8: decided on a balance read from the venue every time. The stored
+      // row can lag a sell for far longer than any window (it showed none of a
+      // burst's sells 15 minutes on), and the per-account balance limiter may
+      // serve a bot's balance check an answer read before this bot's last
+      // sell, so the read is tagged as one the limiter always sends live.
+      this.pruneHedgeShortSells()
       const readStart = this.hedgeShortTick()
-      const live = await this.checkAssets(true, true)
+      const live = await withExchangeCaller(HEDGE_SHORT_SELL_CALLER, () =>
+        this.checkAssets(true, true),
+      )
       const liveFree = live?.get(asset)?.free
       if (liveFree === undefined) {
         return null
@@ -25915,8 +26236,8 @@ function createDCABotHelper<
      * Core spec 261 §3.7. Short-leg sells {@link refuseSpendingHeldFunds}
      * accepted, by client order id. `settledTick` is set when the send ends:
      * a live read that began after it reflects the sell. `settledAt` (clock)
-     * keeps the entry for {@link HEDGE_SHORT_RECENT_MS}, the window in which
-     * the stored balance is not trusted to show it. Ticks, not clock time,
+     * keeps the entry for {@link HEDGE_SHORT_RECENT_MS}, after which it is
+     * pruned (a live read begun after `settledTick` already shows it). Ticks, not clock time,
      * order a send against a read: the two can share a millisecond.
      */
     private hedgeShortInFlight?: Map<
@@ -25936,21 +26257,17 @@ function createDCABotHelper<
       this.hedgeShortInFlight.set(order.clientOrderId, { asset, qty })
     }
 
-    /** Whether a short sell of `asset` is still being placed or is recent. */
-    private hedgeShortRecent(asset: string) {
+    /** Drops settled sells older than {@link HEDGE_SHORT_RECENT_MS}. */
+    private pruneHedgeShortSells() {
       const now = Date.now()
-      let recent = false
       for (const [id, r] of this.hedgeShortInFlight ?? []) {
         if (
           r.settledAt !== undefined &&
           now - r.settledAt > HEDGE_SHORT_RECENT_MS
         ) {
           this.hedgeShortInFlight?.delete(id)
-        } else if (r.asset === asset) {
-          recent = true
         }
       }
-      return recent
     }
 
     /** Base of `asset` accepted and not reflected in a live read begun at `readStart`. */
@@ -28867,8 +29184,14 @@ function createDCABotHelper<
       if (!deal) {
         return
       }
-      const exit = this.splitCloses?.get(dealId)
-      const entry = this.entrySplits?.get(dealId)
+      // Spec 322 — a deal that is closed, cancelled or being closed has no
+      // running close: never write one onto it, whatever is still in memory.
+      const over =
+        deal.deal.status === DCADealStatusEnum.closed ||
+        deal.deal.status === DCADealStatusEnum.canceled ||
+        !!this.pendingClose?.has(dealId)
+      const exit = over ? undefined : this.splitCloses?.get(dealId)
+      const entry = over ? undefined : this.entrySplits?.get(dealId)
       const st = exit ?? entry
       const now = Date.now()
       const executionSplit = st
@@ -28882,7 +29205,7 @@ function createDCABotHelper<
             updatedAt: now,
           }
         : null
-      const ctx = this.closeExecutionContext?.get(dealId)
+      const ctx = over ? undefined : this.closeExecutionContext?.get(dealId)
       const closeExecution =
         ctx &&
         (ctx.execution.mode === 'limit' || ctx.execution.mode === 'chase')
@@ -38412,8 +38735,16 @@ function createDCABotHelper<
         requiredQty === 0 &&
         settings.type !== AddFundsTypeEnum.perc
       ) {
+        // requiredQty is rounded to the lot step, so below one lot it is 0;
+        // name the size the webhook asked for instead.
+        const requestedQty = this.math.round(
+          settings.asset === OrderSizeTypeEnum.base
+            ? +settings.qty
+            : +settings.qty / price,
+          8,
+        )
         this.handleErrors(
-          `Order qty was increased from ${requiredQty} ${deal.deal.symbol.baseAsset} to ${origQty} ${deal.deal.symbol.baseAsset} due to exchange minimum requirements`,
+          `Order qty was increased from ${requestedQty} ${deal.deal.symbol.baseAsset} to ${origQty} ${deal.deal.symbol.baseAsset} due to exchange minimum requirements`,
           'addDealFunds',
           '',
           false,
@@ -38659,8 +38990,16 @@ function createDCABotHelper<
         requiredQty === 0 &&
         settings.type !== AddFundsTypeEnum.perc
       ) {
+        // requiredQty is rounded to the lot step, so below one lot it is 0;
+        // name the size the webhook asked for instead.
+        const requestedQty = this.math.round(
+          settings.asset === OrderSizeTypeEnum.base
+            ? +settings.qty
+            : +settings.qty / price,
+          8,
+        )
         this.handleErrors(
-          `Order qty was increased from ${requiredQty} ${deal.deal.symbol.baseAsset} to ${origQty} ${deal.deal.symbol.baseAsset} due to exchange minimum requirements`,
+          `Order qty was increased from ${requestedQty} ${deal.deal.symbol.baseAsset} to ${origQty} ${deal.deal.symbol.baseAsset} due to exchange minimum requirements`,
           'reduceDealFunds',
           '',
           false,
@@ -40200,5 +40539,7 @@ function createDCABotHelper<
  * checked against a live read instead).
  */
 const HEDGE_SHORT_RECENT_MS = 5 * 60_000
+/** Core spec 261 §3.8: the balance limiter never serves this read from a stored answer. */
+const HEDGE_SHORT_SELL_CALLER = 'bot.hedgeShortSell'
 
 export default createDCABotHelper
